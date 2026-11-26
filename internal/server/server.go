@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -160,7 +161,6 @@ func (s *Server) putTree(w http.ResponseWriter, r *http.Request) {
 
 type buildRequest struct {
 	Environment string `json:"environment"`
-	Definition  string `json:"definition"`
 	Tree        string `json:"tree"`
 	Build       string `json:"build"`
 }
@@ -173,11 +173,6 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	org := r.PathValue("org")
-	def, problems := spec.Parse([]byte(req.Definition))
-	if problems != nil {
-		reply(w, 422, map[string]any{"error": "invalid", "message": "the definition has problems", "problems": problems})
-		return
-	}
 	if !spec.ValidName(req.Environment) || !hashRe.MatchString(req.Tree) {
 		fail(w, 400, "invalid", "environment and tree are required")
 		return
@@ -195,6 +190,18 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 			code = 404
 		}
 		fail(w, code, "invalid", err.Error())
+		return
+	}
+	// The definition is read from the tree, so a build is a function of the tree alone.
+	file := filepath.Join(dir, ".bree", "environments", req.Environment+".yml")
+	text, err := os.ReadFile(file)
+	if err != nil {
+		fail(w, 422, "invalid", fmt.Sprintf("the source has no .bree/environments/%s.yml", req.Environment))
+		return
+	}
+	def, problems := spec.Parse(text)
+	if problems != nil {
+		reply(w, 422, map[string]any{"error": "invalid", "message": "the definition has problems", "problems": problems})
 		return
 	}
 
