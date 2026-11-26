@@ -93,3 +93,24 @@ func TestUnknownFieldsAreRejected(t *testing.T) {
 		t.Fatalf("problems: %v", problems)
 	}
 }
+
+func TestRuntime(t *testing.T) {
+	d, problems := Parse([]byte(`version: 0
+base: debian@sha256:` + strings.Repeat("a", 64) + `
+steps:
+  pg: {run: apt-get install postgresql}
+services:
+  db: {run: postgres, ready: pg_isready}
+warm: {services: [db], run: seed}
+workspace:
+  resources: {cpu: 1.5, memory: 512Mi}
+  capabilities: [CHOWN]
+`))
+	if problems != nil {
+		t.Fatal(problems)
+	}
+	rt := d.Runtime()
+	if rt.Workspace.CPUMillicores != 1500 || rt.Workspace.MemoryBytes != 512<<20 || rt.Warm.Run != "seed" || rt.Services["db"].Ready != "pg_isready" {
+		t.Fatalf("%+v", rt)
+	}
+}

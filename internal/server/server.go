@@ -211,7 +211,7 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Info("build finished", "image", image)
-	ev.emit(map[string]any{"event": "built", "image": image, "digest": digest})
+	ev.emit(map[string]any{"event": "built", "image": image, "digest": digest, "runtime": def.Runtime()})
 }
 
 func (s *Server) run(ctx context.Context, org string, req buildRequest, def *spec.Definition, dir string, ev *emitter) (string, string, error) {

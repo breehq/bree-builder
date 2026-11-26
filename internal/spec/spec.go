@@ -38,9 +38,9 @@ type Step struct {
 }
 
 type Service struct {
-	Run   string            `yaml:"run"`
-	Ready string            `yaml:"ready"`
-	Env   map[string]string `yaml:"env"`
+	Run   string            `yaml:"run" json:"run"`
+	Ready string            `yaml:"ready" json:"ready"`
+	Env   map[string]string `yaml:"env" json:"env,omitempty"`
 }
 
 type Warm struct {
