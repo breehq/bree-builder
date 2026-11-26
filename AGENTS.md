@@ -26,4 +26,6 @@ This repo is one project of Bree. The rules that apply to every Bree repo are in
 
 ## Status
 
-First slice: parse and validate, compile, build, push, stream step events; sources by content with a flat tree manifest. Not yet: per-organization daemons, a tree of directory nodes, trusted-only writes to tool caches, egress for steps through Bree's gateway.
+Working end to end with the core: parse and validate, read the definition from the uploaded tree, compile, build with `sh -e` steps, push with a fixed creation time (an unchanged build has the same digest), stream step events, and report the runtime (services, warm stage, resources) for the core's warm stage. Sources by content with a flat tree manifest.
+
+Deferred, with what should make us pick each up: the home repo's [docs/deferred.md](https://github.com/benjaminwood/bree/blob/main/docs/deferred.md). For this repo: per-organization daemons, rootless BuildKit, a tree of directory nodes, blobs in object storage, trusted-only writes to tool caches, egress for steps through Bree's gateway.
