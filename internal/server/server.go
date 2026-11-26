@@ -1,0 +1,360 @@
+// Package server is bree-builder's HTTP API. Only bree-core calls it,
+// proving who it is with its Kubernetes service-account token (ADR 0016).
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/benjaminwood/bree-builder/internal/compile"
+	"github.com/benjaminwood/bree-builder/internal/kube"
+	"github.com/benjaminwood/bree-builder/internal/source"
+	"github.com/benjaminwood/bree-builder/internal/spec"
+	"github.com/moby/buildkit/client"
+	"github.com/tonistiigi/fsutil"
+)
+
+type Config struct {
+	// BuildKit is the daemon address. Each organization should have its own;
+	// in dev one daemon serves all (open in ADR 0016).
+	BuildKit string
+	// PushPrefix is where images are pushed; PullPrefix is how Substrate's
+	// workers name the same repository.
+	PushPrefix, PullPrefix string
+	// CachePrefix holds the registry build cache.
+	CachePrefix string
+	// InsecureRegistries are pushed to over plain HTTP (dev only).
+	InsecureRegistries bool
+	AgentLayer         string
+	// Caller is the only Kubernetes user allowed to call: bree-core's service account.
+	Caller string
+	Store  *source.Store
+	Work   string
+	Review kube.Reviewer
+}
+
+type Server struct{ cfg Config }
+
+func New(cfg Config) *Server { return &Server{cfg: cfg} }
+
+var (
+	orgRe  = regexp.MustCompile(`^[0-9a-f-]{36}$`)
+	hashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	mux.Handle("POST /v0/validate", s.auth(s.validate))
+	mux.Handle("POST /v0/orgs/{org}/blobs/missing", s.auth(s.missing))
+	mux.Handle("PUT /v0/orgs/{org}/blobs/{hash}", s.auth(s.putBlob))
+	mux.Handle("POST /v0/orgs/{org}/trees", s.auth(s.putTree))
+	mux.Handle("POST /v0/orgs/{org}/builds", s.auth(s.build))
+	return mux
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || token == "" {
+			fail(w, 401, "unauthenticated", "a bearer token is required")
+			return
+		}
+		user, err := s.cfg.Review.Review(r.Context(), token)
+		if err != nil || user != s.cfg.Caller {
+			slog.Warn("refused a caller", "user", user, "error", err)
+			fail(w, 401, "unauthenticated", "only bree-core may call this")
+			return
+		}
+		if org := r.PathValue("org"); org != "" && !orgRe.MatchString(org) {
+			fail(w, 400, "invalid", "invalid organization")
+			return
+		}
+		next(w, r)
+	})
+}
+
+type validation struct {
+	Name     string         `json:"name"`
+	Problems []spec.Problem `json:"problems"`
+}
+
+func (s *Server) validate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Environments map[string]string `json:"environments"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	names := make([]string, 0, len(req.Environments))
+	for n := range req.Environments {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := []validation{}
+	for _, n := range names {
+		v := validation{Name: n, Problems: []spec.Problem{}}
+		if !spec.ValidName(n) {
+			v.Problems = append(v.Problems, spec.Problem{Message: "environment names use lowercase letters, digits and dashes (up to 40)"})
+		}
+		if _, ps := spec.Parse([]byte(req.Environments[n])); ps != nil {
+			v.Problems = append(v.Problems, ps...)
+		}
+		out = append(out, v)
+	}
+	reply(w, 200, map[string]any{"environments": out})
+}
+
+func (s *Server) missing(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Hashes []string `json:"hashes"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	missing, err := s.cfg.Store.Missing(r.PathValue("org"), req.Hashes)
+	if err != nil {
+		fail(w, 400, "invalid", err.Error())
+		return
+	}
+	reply(w, 200, map[string]any{"missing": missing})
+}
+
+func (s *Server) putBlob(w http.ResponseWriter, r *http.Request) {
+	hash := r.PathValue("hash")
+	if !hashRe.MatchString(hash) {
+		fail(w, 400, "invalid", "invalid hash")
+		return
+	}
+	if err := s.cfg.Store.PutBlob(r.PathValue("org"), hash, http.MaxBytesReader(w, r.Body, 2<<30)); err != nil {
+		fail(w, 400, "invalid", err.Error())
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) putTree(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Entries []source.Entry `json:"entries"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	tree, err := s.cfg.Store.PutTree(r.PathValue("org"), req.Entries)
+	if err != nil {
+		fail(w, 400, "invalid", err.Error())
+		return
+	}
+	reply(w, 200, map[string]any{"tree": tree})
+}
+
+type buildRequest struct {
+	Environment string `json:"environment"`
+	Definition  string `json:"definition"`
+	Tree        string `json:"tree"`
+	Build       string `json:"build"`
+}
+
+// build runs one environment build and streams its events as NDJSON. The last
+// event is "built" (with the image) or "failed".
+func (s *Server) build(w http.ResponseWriter, r *http.Request) {
+	var req buildRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	org := r.PathValue("org")
+	def, problems := spec.Parse([]byte(req.Definition))
+	if problems != nil {
+		reply(w, 422, map[string]any{"error": "invalid", "message": "the definition has problems", "problems": problems})
+		return
+	}
+	if !spec.ValidName(req.Environment) || !hashRe.MatchString(req.Tree) {
+		fail(w, 400, "invalid", "environment and tree are required")
+		return
+	}
+
+	dir, err := os.MkdirTemp(s.cfg.Work, "source-*")
+	if err != nil {
+		fail(w, 500, "internal", err.Error())
+		return
+	}
+	defer os.RemoveAll(dir)
+	if err := s.cfg.Store.Materialize(org, req.Tree, dir); err != nil {
+		code := 500
+		if errors.Is(err, source.ErrUnknown) {
+			code = 404
+		}
+		fail(w, code, "invalid", err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(200)
+	ev := newEmitter(w)
+	log := slog.With("org", org, "environment", req.Environment, "build", req.Build, "tree", req.Tree)
+	log.Info("build started")
+
+	image, digest, err := s.run(r.Context(), org, req, def, dir, ev)
+	if err != nil {
+		log.Warn("build failed", "error", err)
+		ev.emit(map[string]any{"event": "failed", "message": err.Error()})
+		return
+	}
+	log.Info("build finished", "image", image)
+	ev.emit(map[string]any{"event": "built", "image": image, "digest": digest})
+}
+
+func (s *Server) run(ctx context.Context, org string, req buildRequest, def *spec.Definition, dir string, ev *emitter) (string, string, error) {
+	c, err := client.New(ctx, s.cfg.BuildKit)
+	if err != nil {
+		return "", "", fmt.Errorf("connecting to BuildKit: %w", err)
+	}
+	defer c.Close()
+	fsys, err := fsutil.NewFS(dir)
+	if err != nil {
+		return "", "", err
+	}
+
+	repo := fmt.Sprintf("orgs/%s/environments/%s", org, req.Environment)
+	insecure := map[string]string{}
+	if s.cfg.InsecureRegistries {
+		insecure["registry.insecure"] = "true"
+	}
+	cacheAttrs := func(extra map[string]string) map[string]string {
+		m := map[string]string{"ref": s.cfg.CachePrefix + "/" + repo + ":cache"}
+		for k, v := range insecure {
+			m[k] = v
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	push := map[string]string{"name": s.cfg.PushPrefix + "/" + repo + ":" + shortBuild(req.Build), "push": "true", "oci-mediatypes": "true"}
+	for k, v := range insecure {
+		push[k] = v
+	}
+
+	plan := compile.Plan{Definition: def, Scope: org + "/" + req.Environment, AgentLayer: s.cfg.AgentLayer}
+	status := make(chan *client.SolveStatus)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		track(status, def, ev)
+	}()
+	resp, err := c.Build(ctx, client.SolveOpt{
+		LocalMounts:  map[string]fsutil.FS{compile.SourceName: fsys},
+		Exports:      []client.ExportEntry{{Type: client.ExporterImage, Attrs: push}},
+		CacheExports: []client.CacheOptionsEntry{{Type: "registry", Attrs: cacheAttrs(map[string]string{"mode": "max", "image-manifest": "true", "ignore-error": "true"})}},
+		CacheImports: []client.CacheOptionsEntry{{Type: "registry", Attrs: cacheAttrs(nil)}},
+	}, "bree-builder", plan.Build, status)
+	<-done
+	if err != nil {
+		return "", "", err
+	}
+	digest := resp.ExporterResponse["containerimage.digest"]
+	if digest == "" {
+		return "", "", errors.New("BuildKit returned no image digest")
+	}
+	return s.cfg.PullPrefix + "/" + repo + "@" + digest, digest, nil
+}
+
+func shortBuild(id string) string {
+	id = strings.ReplaceAll(id, "-", "")
+	if id == "" {
+		return "latest"
+	}
+	if len(id) > 32 {
+		id = id[:32]
+	}
+	return id
+}
+
+// track turns BuildKit's progress into step events, with each step's output.
+func track(status <-chan *client.SolveStatus, def *spec.Definition, ev *emitter) {
+	steps := map[string]string{}
+	for name := range def.Steps {
+		steps[compile.StepVertex(name)] = name
+	}
+	vertexStep := map[string]string{}
+	started := map[string]time.Time{}
+	finished := map[string]bool{}
+	for s := range status {
+		for _, v := range s.Vertexes {
+			name, ok := steps[v.Name]
+			if !ok {
+				continue
+			}
+			vertexStep[v.Digest.String()] = name
+			switch {
+			case finished[name]:
+			case v.Cached:
+				finished[name] = true
+				ev.emit(map[string]any{"event": "step", "step": name, "status": "cached"})
+			case v.Error != "":
+				finished[name] = true
+				ev.emit(map[string]any{"event": "step", "step": name, "status": "failed", "error": v.Error})
+			case v.Completed != nil && v.Started != nil:
+				finished[name] = true
+				ev.emit(map[string]any{"event": "step", "step": name, "status": "done", "seconds": v.Completed.Sub(*v.Started).Seconds()})
+			case v.Started != nil && started[name].IsZero():
+				started[name] = *v.Started
+				ev.emit(map[string]any{"event": "step", "step": name, "status": "running"})
+			}
+		}
+		for _, l := range s.Logs {
+			if name, ok := vertexStep[l.Vertex.String()]; ok {
+				for _, line := range strings.Split(strings.TrimRight(string(l.Data), "\n"), "\n") {
+					ev.emit(map[string]any{"event": "log", "step": name, "line": line})
+				}
+			}
+		}
+	}
+}
+
+type emitter struct {
+	w http.ResponseWriter
+	f http.Flusher
+}
+
+func newEmitter(w http.ResponseWriter) *emitter {
+	f, _ := w.(http.Flusher)
+	return &emitter{w: w, f: f}
+}
+
+func (e *emitter) emit(v map[string]any) {
+	v["at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	b, _ := json.Marshal(v)
+	e.w.Write(append(b, '\n'))
+	if e.f != nil {
+		e.f.Flush()
+	}
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(v); err != nil {
+		fail(w, 400, "invalid", "invalid JSON: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func reply(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, code int, kind, message string) {
+	reply(w, code, map[string]string{"error": kind, "message": message})
+}

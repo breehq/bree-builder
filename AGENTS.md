@@ -1,0 +1,29 @@
+# AGENTS.md: bree-builder
+
+Builds environments ([ADR 0016](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0016-environment-builds.md)): parses `.bree/environments/*.yml`, compiles each definition to BuildKit LLB, runs it on the organization's BuildKit daemon, and pushes the image. It also stores source trees by content for the CLI's uploads.
+
+## Read first
+
+This repo is one project of Bree. The rules that apply to every Bree repo are in the home repo:
+
+- `../AGENTS.md` when this repo is checked out inside the home repo, or [benjaminwood/bree/AGENTS.md](https://github.com/benjaminwood/bree/blob/main/AGENTS.md)
+- [docs/architecture.md](https://github.com/benjaminwood/bree/blob/main/docs/architecture.md), [docs/decisions/](https://github.com/benjaminwood/bree/tree/main/docs/decisions), and the format in [docs/reference/environment-definitions.md](https://github.com/benjaminwood/bree/blob/main/docs/reference/environment-definitions.md)
+
+## Scope
+
+- **Only bree-core calls it,** with its service-account token, which the builder checks by TokenReview. The builder never calls Substrate; the core turns images into templates and warm tags.
+- **It's BuildKit's only client.** Tenants never reach a daemon or choose a frontend.
+- **Everything is scoped per organization:** sources, cache mounts, registry repositories. Nothing built for one organization can satisfy another's.
+- **Builds receive no secrets.** A step that needs a credential gets it through the egress gateway.
+
+## Working here
+
+- Go. `go test ./...`; before committing, `CGO_ENABLED=1 go test -race ./...`.
+- `internal/spec` is the one parser for environment definitions. Change it with the format reference in the home repo.
+- `internal/compile` builds the LLB. A step's layer is a diff of what it changed; parents come through content-keyed copies so keys follow content.
+- `deploy/bree-builder.yaml` is the deployment; the home repo's `bin/dev builder` builds and deploys it.
+- Log JSON with the organization, environment, build and tree (ADR 0015). Never log a secret.
+
+## Status
+
+First slice: parse and validate, compile, build, push, stream step events; sources by content with a flat tree manifest. Not yet: per-organization daemons, a tree of directory nodes, trusted-only writes to tool caches, egress for steps through Bree's gateway.

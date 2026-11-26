@@ -1,0 +1,54 @@
+# bree-builder: builds environments for bree-core (ADR 0016). Substituted by the
+# home repo's bin/dev: ${IMAGE}, ${BUILDKIT}, ${PUSH_PREFIX}, ${PULL_PREFIX},
+# ${CACHE_PREFIX}, ${AGENT_LAYER}, ${INSECURE}.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: bree-builder, namespace: bree-system}
+---
+# The builder checks bree-core's token with a TokenReview.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: bree-builder-token-review}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:auth-delegator}
+subjects: [{kind: ServiceAccount, name: bree-builder, namespace: bree-system}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: bree-builder, namespace: bree-system, labels: {app: bree-builder}}
+spec:
+  serviceName: bree-builder
+  replicas: 1
+  selector: {matchLabels: {app: bree-builder}}
+  template:
+    metadata: {labels: {app: bree-builder}}
+    spec:
+      serviceAccountName: bree-builder
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532}
+      containers:
+      - name: bree-builder
+        image: ${IMAGE}
+        args:
+        - --buildkit=${BUILDKIT}
+        - --push-prefix=${PUSH_PREFIX}
+        - --pull-prefix=${PULL_PREFIX}
+        - --cache-prefix=${CACHE_PREFIX}
+        - --agent-layer=${AGENT_LAYER}
+        - --insecure-registries=${INSECURE}
+        ports: [{name: http, containerPort: 8080}]
+        readinessProbe:
+          httpGet: {path: /readyz, port: http}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+        volumeMounts: [{name: state, mountPath: /var/lib/bree-builder}]
+  volumeClaimTemplates:
+  - metadata: {name: state}
+    spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 20Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: bree-builder, namespace: bree-system}
+spec:
+  selector: {app: bree-builder}
+  ports: [{name: http, port: 8080, targetPort: http}]

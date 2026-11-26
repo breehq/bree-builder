@@ -1,0 +1,106 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/benjaminwood/bree-builder/internal/source"
+)
+
+type reviewer map[string]string
+
+func (r reviewer) Review(_ context.Context, token string) (string, error) {
+	if u, ok := r[token]; ok {
+		return u, nil
+	}
+	return "", errors.New("unknown token")
+}
+
+const core = "system:serviceaccount:bree-system:bree-core"
+const org = "01a21950-1316-725b-8c44-feca8da3d291"
+
+func setup(t *testing.T) *httptest.Server {
+	srv := httptest.NewServer(New(Config{
+		Caller: core,
+		Store:  &source.Store{Root: t.TempDir()},
+		Work:   t.TempDir(),
+		Review: reviewer{"core-token": core, "other-token": "system:serviceaccount:default:default"},
+	}).Handler())
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func call(t *testing.T, srv *httptest.Server, token, method, path, body string) (int, map[string]any) {
+	req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestOnlyTheCoreMayCall(t *testing.T) {
+	srv := setup(t)
+	for _, token := range []string{"", "other-token", "forged"} {
+		if code, _ := call(t, srv, token, "POST", "/v0/validate", `{}`); code != 401 {
+			t.Errorf("token %q: %d", token, code)
+		}
+	}
+	if code, _ := call(t, srv, "core-token", "POST", "/v0/validate", `{"environments":{}}`); code != 200 {
+		t.Errorf("core: %d", code)
+	}
+}
+
+func TestValidateReportsProblemsPerEnvironment(t *testing.T) {
+	srv := setup(t)
+	body, _ := json.Marshal(map[string]any{"environments": map[string]string{
+		"web":     "version: 0\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x}}\n",
+		"Bad Env": "version: 0\nbase: debian\n",
+	}})
+	code, out := call(t, srv, "core-token", "POST", "/v0/validate", string(body))
+	envs := out["environments"].([]any)
+	if code != 200 || len(envs) != 2 {
+		t.Fatalf("%d %v", code, out)
+	}
+	bad := envs[0].(map[string]any)
+	if bad["name"] != "Bad Env" || len(bad["problems"].([]any)) < 2 {
+		t.Fatalf("bad: %v", bad)
+	}
+	if len(envs[1].(map[string]any)["problems"].([]any)) != 0 {
+		t.Fatalf("web: %v", envs[1])
+	}
+}
+
+func TestUploadingASourceTree(t *testing.T) {
+	srv := setup(t)
+	sum := sha256.Sum256([]byte("hello"))
+	h := hex.EncodeToString(sum[:])
+
+	_, out := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/blobs/missing", `{"hashes":["`+h+`"]}`)
+	if len(out["missing"].([]any)) != 1 {
+		t.Fatalf("missing %v", out)
+	}
+	if code, _ := call(t, srv, "core-token", "PUT", "/v0/orgs/"+org+"/blobs/"+h, "hello"); code != 204 {
+		t.Fatalf("put %d", code)
+	}
+	code, out := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/trees", `{"entries":[{"path":"a.txt","mode":420,"hash":"`+h+`"}]}`)
+	if code != 200 || len(out["tree"].(string)) != 64 {
+		t.Fatalf("tree %d %v", code, out)
+	}
+	if code, _ := call(t, srv, "core-token", "POST", "/v0/orgs/not-an-org/trees", `{}`); code != 400 {
+		t.Fatalf("bad org %d", code)
+	}
+}
