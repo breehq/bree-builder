@@ -164,6 +164,12 @@ func (p Plan) imageConfig(ctx context.Context, c gwclient.Client) ([]byte, error
 	if err != nil {
 		return nil, fmt.Errorf("resolving the base image: %w", err)
 	}
+	return p.config(raw)
+}
+
+// config derives the image's config from the base's. Its bytes depend only on
+// the inputs, so an unchanged build has the same digest.
+func (p Plan) config(raw []byte) ([]byte, error) {
 	var img ocispecs.Image
 	if err := json.Unmarshal(raw, &img); err != nil {
 		return nil, fmt.Errorf("the base image's config: %w", err)
@@ -191,8 +197,8 @@ func (p Plan) imageConfig(ctx context.Context, c gwclient.Client) ([]byte, error
 		path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	}
 	set("PATH", "/opt/bree/bin:"+path)
-	for k, v := range AgentEnv {
-		set(k, v)
+	for _, k := range sortedKeys(AgentEnv) {
+		set(k, AgentEnv[k])
 	}
 	img.Config.Env = nil
 	for _, k := range keys {
