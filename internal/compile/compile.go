@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/benjaminwood/bree-builder/internal/spec"
+	"github.com/distribution/reference"
 	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/client/llb/sourceresolver"
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
@@ -153,7 +154,11 @@ var platform = ocispecs.Platform{OS: "linux", Architecture: "amd64"}
 // imageConfig is the base image's config with the agent layer's runtime added:
 // the runner as entrypoint, its tools on PATH, the egress trust bundle.
 func (p Plan) imageConfig(ctx context.Context, c gwclient.Client) ([]byte, error) {
-	_, _, raw, err := c.ResolveImageConfig(ctx, p.Definition.Base, sourceresolver.Opt{
+	named, err := reference.ParseNormalizedNamed(p.Definition.Base)
+	if err != nil {
+		return nil, fmt.Errorf("the base image reference: %w", err)
+	}
+	_, _, raw, err := c.ResolveImageConfig(ctx, named.String(), sourceresolver.Opt{
 		ImageOpt: &sourceresolver.ResolveImageOpt{Platform: &platform},
 	})
 	if err != nil {
