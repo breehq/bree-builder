@@ -240,7 +240,10 @@ func (s *Server) run(ctx context.Context, org string, req buildRequest, def *spe
 		}
 		return m
 	}
-	push := map[string]string{"name": s.cfg.PushPrefix + "/" + repo + ":" + shortBuild(req.Build), "push": "true", "oci-mediatypes": "true"}
+	// A fixed creation time keeps the digest a function of content, so a cached
+	// rebuild yields the same image and reuses its template and warm snapshot.
+	push := map[string]string{"name": s.cfg.PushPrefix + "/" + repo + ":" + shortBuild(req.Build), "push": "true",
+		"oci-mediatypes": "true", "source-date-epoch": "0"}
 	for k, v := range insecure {
 		push[k] = v
 	}
