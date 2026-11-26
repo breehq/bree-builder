@@ -52,6 +52,9 @@ func TestUploadOnlyWhatsMissingThenMaterialize(t *testing.T) {
 	if string(got) != "hello\n" || st.Mode()&0o111 == 0 {
 		t.Fatalf("materialized %q mode %v", got, st.Mode())
 	}
+	if st, _ := os.Stat(filepath.Join(dir, "src/a.txt")); st.Mode().Perm() != 0o644 {
+		t.Fatalf("a plain file is %v; builds need it readable", st.Mode().Perm())
+	}
 	if err := s.Materialize(other, tree, t.TempDir()); err == nil {
 		t.Fatal("another organization materialized this organization's tree")
 	}

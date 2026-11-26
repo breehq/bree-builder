@@ -99,6 +99,10 @@ func (s *Store) PutBlob(org, hash string, r io.Reader) error {
 	if got := hex.EncodeToString(h.Sum(nil)); got != hash {
 		return fmt.Errorf("the blob hashes to %s, not %s", got, hash)
 	}
+	// Blobs are linked into builds, where anyone may need to read them.
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		return err
+	}
 	return os.Rename(tmp.Name(), p)
 }
 
@@ -194,6 +198,10 @@ func (s *Store) Materialize(org, digest, dir string) error {
 			if err := copyFile(blob, dest, 0o644); err != nil {
 				return err
 			}
+			continue
+		}
+		if err := os.Chmod(dest, 0o644); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -124,7 +124,7 @@ func (p Plan) step(base llb.State, name string, s spec.Step, layers map[string]l
 	}
 
 	opts := []llb.RunOption{
-		llb.Args([]string{"/bin/sh", "-c", s.Run}),
+		llb.Args([]string{"/bin/sh", "-ec", s.Run}),
 		llb.Dir(Workdir),
 		llb.WithCustomName(StepVertex(name)),
 	}
