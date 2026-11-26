@@ -253,10 +253,12 @@ func (s *Server) run(ctx context.Context, org string, req buildRequest, def *spe
 		track(status, def, ev)
 	}()
 	resp, err := c.Build(ctx, client.SolveOpt{
-		LocalMounts:  map[string]fsutil.FS{compile.SourceName: fsys},
-		Exports:      []client.ExportEntry{{Type: client.ExporterImage, Attrs: push}},
-		CacheExports: []client.CacheOptionsEntry{{Type: "registry", Attrs: cacheAttrs(map[string]string{"mode": "max", "image-manifest": "true", "ignore-error": "true"})}},
-		CacheImports: []client.CacheOptionsEntry{{Type: "registry", Attrs: cacheAttrs(nil)}},
+		// BuildKit's client copies cache-import settings into this map.
+		FrontendAttrs: map[string]string{},
+		LocalMounts:   map[string]fsutil.FS{compile.SourceName: fsys},
+		Exports:       []client.ExportEntry{{Type: client.ExporterImage, Attrs: push}},
+		CacheExports:  []client.CacheOptionsEntry{{Type: "registry", Attrs: cacheAttrs(map[string]string{"mode": "max", "image-manifest": "true", "ignore-error": "true"})}},
+		CacheImports:  []client.CacheOptionsEntry{{Type: "registry", Attrs: cacheAttrs(nil)}},
 	}, "bree-builder", plan.Build, status)
 	<-done
 	if err != nil {
