@@ -9,9 +9,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/kube"
 	"github.com/benjaminwood/bree-builder/internal/server"
 	"github.com/benjaminwood/bree-builder/internal/source"
@@ -27,6 +29,8 @@ func main() {
 	agent := flag.String("agent-layer", "", "image holding /opt/bree")
 	caller := flag.String("caller", "system:serviceaccount:bree-system:bree-core", "the only Kubernetes user allowed to call")
 	state := flag.String("state-dir", "/var/lib/bree-builder", "sources and scratch space")
+	gitHosts := flag.String("git-hosts", "github.com", "comma-separated hosts repositories are fetched from")
+	gitPlain := flag.Bool("git-plain-http", false, "allow fetching repositories over plain HTTP (dev only)")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("component", "bree-builder"))
@@ -43,13 +47,15 @@ func main() {
 	}
 	work := filepath.Join(*state, "work")
 	os.MkdirAll(work, 0o700)
+	store := &source.Store{Root: filepath.Join(*state, "sources")}
 
 	srv := &http.Server{
 		Addr: *listen,
 		Handler: server.New(server.Config{
 			BuildKit: *buildkit, PushPrefix: *push, PullPrefix: *pull, CachePrefix: *cache,
 			InsecureRegistries: *insecure, AgentLayer: *agent, Caller: *caller,
-			Store: &source.Store{Root: filepath.Join(*state, "sources")}, Work: work, Review: review,
+			Store: store, Work: work, Review: review,
+			Git: &gitsource.Fetcher{Hosts: strings.Split(*gitHosts, ","), PlainHTTP: *gitPlain, Store: store, Work: work},
 		}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}

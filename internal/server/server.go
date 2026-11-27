@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/benjaminwood/bree-builder/internal/compile"
+	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/kube"
 	"github.com/benjaminwood/bree-builder/internal/source"
 	"github.com/benjaminwood/bree-builder/internal/spec"
@@ -42,6 +43,8 @@ type Config struct {
 	Store  *source.Store
 	Work   string
 	Review kube.Reviewer
+	// Git fetches repositories into Store (ADR 0017).
+	Git *gitsource.Fetcher
 }
 
 type Server struct{ cfg Config }
@@ -60,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /v0/orgs/{org}/blobs/missing", s.auth(s.missing))
 	mux.Handle("PUT /v0/orgs/{org}/blobs/{hash}", s.auth(s.putBlob))
 	mux.Handle("POST /v0/orgs/{org}/trees", s.auth(s.putTree))
+	mux.Handle("POST /v0/orgs/{org}/sources/git", s.auth(s.fetchGit))
 	mux.Handle("POST /v0/orgs/{org}/builds", s.auth(s.build))
 	return mux
 }
@@ -350,6 +354,32 @@ func (e *emitter) emit(v map[string]any) {
 	e.w.Write(append(b, '\n'))
 	if e.f != nil {
 		e.f.Flush()
+	}
+}
+
+// fetchGit stores a repository's ref as a tree. The token is the core's,
+// minted for this fetch; it's never logged or kept.
+func (s *Server) fetchGit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL   string `json:"url"`
+		Ref   string `json:"ref"`
+		Token string `json:"token"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	org := r.PathValue("org")
+	log := slog.With("org", org, "url", req.URL, "ref", req.Ref)
+	res, err := s.cfg.Git.Fetch(r.Context(), org, req.URL, req.Ref, req.Token)
+	switch {
+	case errors.Is(err, gitsource.ErrNotFound):
+		fail(w, 404, "not_found", err.Error())
+	case err != nil:
+		log.Warn("git fetch failed", "error", err)
+		fail(w, 422, "fetch_failed", err.Error())
+	default:
+		log.Info("git fetched", "commit", res.Commit, "tree", res.Tree)
+		reply(w, 200, res)
 	}
 }
 
