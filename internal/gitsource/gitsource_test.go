@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -46,6 +48,10 @@ func serve(t *testing.T) string {
 	run(t, work, "commit", "-q", "-m", "first")
 	run(t, work, "checkout", "-q", "-b", "feature")
 	os.WriteFile(filepath.Join(work, "feature.txt"), []byte("new\n"), 0o644)
+	os.MkdirAll(filepath.Join(work, ".bree", "environments"), 0o755)
+	os.WriteFile(filepath.Join(work, ".bree", "environments", "web.yml"), []byte("version: 0\n"), 0o644)
+	os.WriteFile(filepath.Join(work, ".bree", "environments", "api.yml"), []byte("version: 0\n"), 0o644)
+	os.WriteFile(filepath.Join(work, ".bree", "environments", "notes.txt"), []byte("x\n"), 0o644)
 	run(t, work, "add", ".")
 	run(t, work, "commit", "-q", "-m", "second")
 	run(t, work, "checkout", "-q", "main")
@@ -100,8 +106,11 @@ func TestFetchStoresTheRefsFiles(t *testing.T) {
 	if feature.Ref != "refs/heads/feature" || feature.Tree == main.Tree || feature.Commit == main.Commit {
 		t.Fatalf("feature %+v main %+v", feature, main)
 	}
+	if !slices.Equal(main.Environments, []string{}) || !slices.Equal(feature.Environments, []string{"api", "web"}) {
+		t.Fatalf("environments: main %v, feature %v", main.Environments, feature.Environments)
+	}
 	again, _ := f.Fetch(context.Background(), org, repoURL, "refs/heads/main", nil)
-	if again != main {
+	if !reflect.DeepEqual(again, main) {
 		t.Fatalf("the same ref fetched twice differs: %+v %+v", again, main)
 	}
 }

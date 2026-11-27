@@ -43,6 +43,8 @@ type Result struct {
 	Commit string `json:"commit"`
 	// Ref is the full name the ref resolved to, such as refs/heads/main.
 	Ref string `json:"ref"`
+	// Environments are the names the commit's .bree/environments/ defines.
+	Environments []string `json:"environments"`
 }
 
 // ErrNotFound is a repository or ref that doesn't exist, or that the token can't see.
@@ -103,7 +105,27 @@ func (f *Fetcher) Fetch(ctx context.Context, org, rawURL, ref string, cred *Cred
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{Tree: digest, Commit: head.Hash().String(), Ref: name.String()}, nil
+	return Result{
+		Tree:         digest,
+		Commit:       head.Hash().String(),
+		Ref:          name.String(),
+		Environments: environments(tree),
+	}, nil
+}
+
+func environments(root *object.Tree) []string {
+	names := []string{}
+	dir, err := root.Tree(".bree/environments")
+	if err != nil {
+		return names
+	}
+	for _, e := range dir.Entries {
+		if name, ok := strings.CutSuffix(e.Name, ".yml"); ok && e.Mode.IsFile() && name != "" {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 func (f *Fetcher) check(rawURL string) error {

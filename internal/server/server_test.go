@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -81,26 +79,5 @@ func TestValidateReportsProblemsPerEnvironment(t *testing.T) {
 	}
 	if len(envs[1].(map[string]any)["problems"].([]any)) != 0 {
 		t.Fatalf("web: %v", envs[1])
-	}
-}
-
-func TestUploadingASourceTree(t *testing.T) {
-	srv := setup(t)
-	sum := sha256.Sum256([]byte("hello"))
-	h := hex.EncodeToString(sum[:])
-
-	_, out := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/blobs/missing", `{"hashes":["`+h+`"]}`)
-	if len(out["missing"].([]any)) != 1 {
-		t.Fatalf("missing %v", out)
-	}
-	if code, _ := call(t, srv, "core-token", "PUT", "/v0/orgs/"+org+"/blobs/"+h, "hello"); code != 204 {
-		t.Fatalf("put %d", code)
-	}
-	code, out := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/trees", `{"entries":[{"path":"a.txt","mode":420,"hash":"`+h+`"}]}`)
-	if code != 200 || len(out["tree"].(string)) != 64 {
-		t.Fatalf("tree %d %v", code, out)
-	}
-	if code, _ := call(t, srv, "core-token", "POST", "/v0/orgs/not-an-org/trees", `{}`); code != 400 {
-		t.Fatalf("bad org %d", code)
 	}
 }

@@ -60,9 +60,6 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	mux.Handle("POST /v0/validate", s.auth(s.validate))
-	mux.Handle("POST /v0/orgs/{org}/blobs/missing", s.auth(s.missing))
-	mux.Handle("PUT /v0/orgs/{org}/blobs/{hash}", s.auth(s.putBlob))
-	mux.Handle("POST /v0/orgs/{org}/trees", s.auth(s.putTree))
 	mux.Handle("POST /v0/orgs/{org}/sources/git", s.auth(s.fetchGit))
 	mux.Handle("POST /v0/orgs/{org}/builds", s.auth(s.build))
 	return mux
@@ -118,49 +115,6 @@ func (s *Server) validate(w http.ResponseWriter, r *http.Request) {
 		out = append(out, v)
 	}
 	reply(w, 200, map[string]any{"environments": out})
-}
-
-func (s *Server) missing(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Hashes []string `json:"hashes"`
-	}
-	if !decode(w, r, &req) {
-		return
-	}
-	missing, err := s.cfg.Store.Missing(r.PathValue("org"), req.Hashes)
-	if err != nil {
-		fail(w, 400, "invalid", err.Error())
-		return
-	}
-	reply(w, 200, map[string]any{"missing": missing})
-}
-
-func (s *Server) putBlob(w http.ResponseWriter, r *http.Request) {
-	hash := r.PathValue("hash")
-	if !hashRe.MatchString(hash) {
-		fail(w, 400, "invalid", "invalid hash")
-		return
-	}
-	if err := s.cfg.Store.PutBlob(r.PathValue("org"), hash, http.MaxBytesReader(w, r.Body, 2<<30)); err != nil {
-		fail(w, 400, "invalid", err.Error())
-		return
-	}
-	w.WriteHeader(204)
-}
-
-func (s *Server) putTree(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Entries []source.Entry `json:"entries"`
-	}
-	if !decode(w, r, &req) {
-		return
-	}
-	tree, err := s.cfg.Store.PutTree(r.PathValue("org"), req.Entries)
-	if err != nil {
-		fail(w, 400, "invalid", err.Error())
-		return
-	}
-	reply(w, 200, map[string]any{"tree": tree})
 }
 
 type buildRequest struct {
