@@ -50,26 +50,6 @@ func (s *Store) blobPath(org, hash string) (string, error) {
 	return s.dir(org, "blobs", hash[:2], hash)
 }
 
-// Missing returns the hashes the organization hasn't uploaded yet.
-func (s *Store) Missing(org string, hashes []string) ([]string, error) {
-	missing := []string{}
-	seen := map[string]bool{}
-	for _, h := range hashes {
-		if seen[h] {
-			continue
-		}
-		seen[h] = true
-		p, err := s.blobPath(org, h)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) {
-			missing = append(missing, h)
-		}
-	}
-	return missing, nil
-}
-
 // PutBlob stores a blob, checking it hashes to what it claims.
 func (s *Store) PutBlob(org, hash string, r io.Reader) error {
 	p, err := s.blobPath(org, hash)

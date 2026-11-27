@@ -22,7 +22,6 @@ func (r reviewer) Review(_ context.Context, token string) (string, error) {
 }
 
 const core = "system:serviceaccount:bree-system:bree-core"
-const org = "01a21950-1316-725b-8c44-feca8da3d291"
 
 func setup(t *testing.T) *httptest.Server {
 	srv := httptest.NewServer(New(Config{
