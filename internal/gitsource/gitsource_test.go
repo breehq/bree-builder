@@ -69,7 +69,7 @@ func TestFetchStoresTheRefsFiles(t *testing.T) {
 	repoURL := serve(t)
 	f := fetcher(t)
 
-	main, err := f.Fetch(context.Background(), org, repoURL, "", "")
+	main, err := f.Fetch(context.Background(), org, repoURL, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,14 +93,14 @@ func TestFetchStoresTheRefsFiles(t *testing.T) {
 		t.Fatal("main has the feature branch's file")
 	}
 
-	feature, err := f.Fetch(context.Background(), org, repoURL, "feature", "")
+	feature, err := f.Fetch(context.Background(), org, repoURL, "feature", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if feature.Ref != "refs/heads/feature" || feature.Tree == main.Tree || feature.Commit == main.Commit {
 		t.Fatalf("feature %+v main %+v", feature, main)
 	}
-	again, _ := f.Fetch(context.Background(), org, repoURL, "refs/heads/main", "")
+	again, _ := f.Fetch(context.Background(), org, repoURL, "refs/heads/main", nil)
 	if again != main {
 		t.Fatalf("the same ref fetched twice differs: %+v %+v", again, main)
 	}
@@ -111,21 +111,21 @@ func TestFetchRefusals(t *testing.T) {
 	f := fetcher(t)
 	ctx := context.Background()
 
-	if _, err := f.Fetch(ctx, org, repoURL, "nope", ""); !errors.Is(err, ErrNotFound) {
+	if _, err := f.Fetch(ctx, org, repoURL, "nope", nil); !errors.Is(err, ErrNotFound) {
 		t.Errorf("a missing ref: %v", err)
 	}
 	u, _ := url.Parse(repoURL)
 	u.User = url.UserPassword("x", "secret")
-	if _, err := f.Fetch(ctx, org, u.String(), "", ""); err == nil || strings.Contains(err.Error(), "secret") {
+	if _, err := f.Fetch(ctx, org, u.String(), "", nil); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Errorf("a URL with credentials: %v", err)
 	}
 	for _, bad := range []string{"https://internal.svc/repo.git", "file:///etc", "http://github.com/a/b"} {
 		strict := &Fetcher{Hosts: []string{"github.com"}, Store: f.Store, Work: f.Work}
-		if _, err := strict.Fetch(ctx, org, bad, "", ""); err == nil {
+		if _, err := strict.Fetch(ctx, org, bad, "", nil); err == nil {
 			t.Errorf("fetched %s", bad)
 		}
 	}
-	if _, err := f.Fetch(ctx, org, strings.Replace(repoURL, "repo.git", "missing.git", 1), "", ""); !errors.Is(err, ErrNotFound) {
+	if _, err := f.Fetch(ctx, org, strings.Replace(repoURL, "repo.git", "missing.git", 1), "", nil); !errors.Is(err, ErrNotFound) {
 		t.Errorf("a missing repository: %v", err)
 	}
 }

@@ -357,20 +357,20 @@ func (e *emitter) emit(v map[string]any) {
 	}
 }
 
-// fetchGit stores a repository's ref as a tree. The token is the core's,
-// minted for this fetch; it's never logged or kept.
+// fetchGit stores a repository's ref as a tree. Any git provider works: the
+// credential is the core's, minted for this fetch, and never logged or kept.
 func (s *Server) fetchGit(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		URL   string `json:"url"`
-		Ref   string `json:"ref"`
-		Token string `json:"token"`
+		URL        string                `json:"url"`
+		Ref        string                `json:"ref"`
+		Credential *gitsource.Credential `json:"credential"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
 	org := r.PathValue("org")
 	log := slog.With("org", org, "url", req.URL, "ref", req.Ref)
-	res, err := s.cfg.Git.Fetch(r.Context(), org, req.URL, req.Ref, req.Token)
+	res, err := s.cfg.Git.Fetch(r.Context(), org, req.URL, req.Ref, req.Credential)
 	switch {
 	case errors.Is(err, gitsource.ErrNotFound):
 		fail(w, 404, "not_found", err.Error())

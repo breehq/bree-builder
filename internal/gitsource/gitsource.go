@@ -48,16 +48,23 @@ type Result struct {
 // ErrNotFound is a repository or ref that doesn't exist, or that the token can't see.
 var ErrNotFound = errors.New("not found")
 
+// Credential is how a git provider takes a token over HTTP: Basic auth, with
+// a username that varies by provider.
+type Credential struct {
+	Username string `json:"username"`
+	Token    string `json:"token"`
+}
+
 // Fetch resolves ref (a branch or tag; empty is the default branch) in the
-// repository at rawURL and stores its files. The token, if any, is used for
-// this fetch only.
-func (f *Fetcher) Fetch(ctx context.Context, org, rawURL, ref, token string) (Result, error) {
+// repository at rawURL and stores its files. The credential, if any, is used
+// for this fetch only.
+func (f *Fetcher) Fetch(ctx context.Context, org, rawURL, ref string, cred *Credential) (Result, error) {
 	if err := f.check(rawURL); err != nil {
 		return Result{}, err
 	}
 	var auth transport.AuthMethod
-	if token != "" {
-		auth = &githttp.BasicAuth{Username: "x-access-token", Password: token}
+	if cred != nil && cred.Token != "" {
+		auth = &githttp.BasicAuth{Username: cred.Username, Password: cred.Token}
 	}
 
 	name, err := resolve(ctx, rawURL, ref, auth)
