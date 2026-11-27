@@ -45,6 +45,10 @@ type Config struct {
 	Review kube.Reviewer
 	// Git fetches repositories into Store (ADR 0017).
 	Git *gitsource.Fetcher
+	// Images copies image services' images into the organization's registry (ADR 0021).
+	Images interface {
+		Copy(ctx context.Context, org, src string) (pull string, cached bool, err error)
+	}
 }
 
 type Server struct{ cfg Config }
@@ -169,6 +173,12 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 	log := slog.With("org", org, "environment", req.Environment, "build", req.Build, "tree", req.Tree)
 	log.Info("build started")
 
+	serviceImages, err := s.copyImages(r.Context(), org, def, ev)
+	if err != nil {
+		log.Warn("build failed", "error", err)
+		ev.emit(map[string]any{"event": "failed", "message": err.Error()})
+		return
+	}
 	image, digest, err := s.run(r.Context(), org, req, def, dir, ev)
 	if err != nil {
 		log.Warn("build failed", "error", err)
@@ -176,7 +186,43 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Info("build finished", "image", image)
-	ev.emit(map[string]any{"event": "built", "image": image, "digest": digest, "runtime": def.Runtime()})
+	ev.emit(map[string]any{"event": "built", "image": image, "digest": digest, "runtime": def.Runtime(serviceImages)})
+}
+
+// copyImages copies each image service's image into the organization's
+// registry, as a step named after the service.
+func (s *Server) copyImages(ctx context.Context, org string, def *spec.Definition, ev *emitter) (map[string]string, error) {
+	out := map[string]string{}
+	for _, name := range sortedNames(def.Services) {
+		svc := def.Services[name]
+		if svc.Image == "" {
+			continue
+		}
+		step := "service " + name
+		started := time.Now()
+		ev.emit(map[string]any{"event": "step", "step": step, "status": "running"})
+		pull, cached, err := s.cfg.Images.Copy(ctx, org, svc.Image)
+		if err != nil {
+			ev.emit(map[string]any{"event": "step", "step": step, "status": "failed", "error": err.Error()})
+			return nil, fmt.Errorf("service %s: %w", name, err)
+		}
+		if cached {
+			ev.emit(map[string]any{"event": "step", "step": step, "status": "cached"})
+		} else {
+			ev.emit(map[string]any{"event": "step", "step": step, "status": "done", "seconds": time.Since(started).Seconds()})
+		}
+		out[name] = pull
+	}
+	return out, nil
+}
+
+func sortedNames[V any](m map[string]V) []string {
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
 }
 
 func (s *Server) run(ctx context.Context, org string, req buildRequest, def *spec.Definition, dir string, ev *emitter) (string, string, error) {

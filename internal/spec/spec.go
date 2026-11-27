@@ -37,10 +37,17 @@ type Step struct {
 	Timeout string            `yaml:"timeout"`
 }
 
+// Service is a long-running process of the workspace: a command run in it
+// (`run`), or a container from its own image beside it (`image`, ADR 0021).
 type Service struct {
-	Run   string            `yaml:"run" json:"run"`
-	Ready string            `yaml:"ready" json:"ready"`
-	Env   map[string]string `yaml:"env" json:"env,omitempty"`
+	Run          string            `yaml:"run"`
+	Image        string            `yaml:"image"`
+	Command      []string          `yaml:"command"`
+	Args         []string          `yaml:"args"`
+	Env          map[string]string `yaml:"env"`
+	Capabilities []string          `yaml:"capabilities"`
+	Ready        string            `yaml:"ready"`
+	Port         int               `yaml:"port"`
 }
 
 type Warm struct {
@@ -78,11 +85,11 @@ var (
 	pinnedRe = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
 	envRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	memRe    = regexp.MustCompile(`^[0-9]+(Mi|Gi)$`)
-	// Capabilities a workspace may add beyond Substrate's defaults.
+	// Capabilities a workspace or a service may add: those Substrate accepts.
 	capabilities = map[string]bool{
-		"CHOWN": true, "DAC_OVERRIDE": true, "FOWNER": true, "FSETID": true, "KILL": true,
-		"SETGID": true, "SETUID": true, "SETPCAP": true, "NET_BIND_SERVICE": true, "SYS_CHROOT": true,
-		"MKNOD": true, "AUDIT_WRITE": true, "SETFCAP": true,
+		"AUDIT_WRITE": true, "CHOWN": true, "DAC_OVERRIDE": true, "FOWNER": true, "FSETID": true,
+		"KILL": true, "NET_BIND_SERVICE": true, "SETFCAP": true, "SETGID": true, "SETPCAP": true,
+		"SETUID": true, "SYS_CHROOT": true,
 	}
 )
 
@@ -167,11 +174,36 @@ func (d *Definition) Validate() []Problem {
 		if !ValidName(name) {
 			add(p, "names use lowercase letters, digits and dashes (up to 40)")
 		}
-		if strings.TrimSpace(s.Run) == "" {
-			add(p+".run", "required")
+		run, image := strings.TrimSpace(s.Run) != "", strings.TrimSpace(s.Image) != ""
+		switch {
+		case run && image:
+			add(p, "give either run (a command in the workspace) or image (a container beside it), not both")
+		case !run && !image:
+			add(p, "give run (a command in the workspace) or image (a container beside it)")
+		case image && !pinnedRe.MatchString(s.Image):
+			add(p+".image", "pin it by digest (name@sha256:…) so the build is reproducible")
 		}
-		if strings.TrimSpace(s.Ready) == "" {
-			add(p+".ready", "required: a command that exits 0 once the service is ready")
+		if !image {
+			if len(s.Command) > 0 {
+				add(p+".command", "only for image services; put the command in run")
+			}
+			if len(s.Args) > 0 {
+				add(p+".args", "only for image services")
+			}
+			if len(s.Capabilities) > 0 {
+				add(p+".capabilities", "only for image services; a run service has the workspace's capabilities")
+			}
+		}
+		if strings.TrimSpace(s.Ready) == "" && s.Port == 0 {
+			add(p, "say how to tell it's ready: ready (a command that exits 0) or port (accepting connections)")
+		}
+		if s.Port < 0 || s.Port > 65535 {
+			add(p+".port", "use a port between 1 and 65535")
+		}
+		for _, c := range s.Capabilities {
+			if !capabilities[c] {
+				add(p+".capabilities", "%q isn't a capability a service can add", c)
+			}
 		}
 		checkEnv(s.Env, p+".env", add)
 	}

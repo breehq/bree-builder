@@ -26,6 +26,13 @@ steps:
     inputs: [.ruby-version]
 services:
   db: {run: postgres -D /var/lib/pg, ready: pg_isready}
+  cache:
+    image: redis:7@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    command: [redis-server]
+    args: [--save, ""]
+    env: {REDIS_ARGS: x}
+    capabilities: [SETUID, SETGID]
+    port: 6379
 warm:
   services: [db]
   run: bin/seed
@@ -56,7 +63,10 @@ steps:
   Bad_Name: {run: z, inputs: [/etc/passwd, ../secrets]}
   c: {needs: [missing], timeout: forever, caches: {x: relative}}
 services:
-  db: {run: postgres}
+  db: {run: postgres, capabilities: [CHOWN]}
+  both: {run: x, image: y, ready: z}
+  neither: {ready: z}
+  loose: {image: "postgres:17", port: 70000, capabilities: [SYS_ADMIN]}
 warm: {services: [cache]}
 workspace:
   resources: {memory: 4GB}
@@ -76,7 +86,13 @@ workspace:
 		`steps.c.needs: no step named "missing"`,
 		"steps.c.timeout: use a duration such as 10m",
 		"steps.c.caches.x: the path must be absolute",
-		"services.db.ready: required: a command that exits 0 once the service is ready",
+		"services.db: say how to tell it's ready: ready (a command that exits 0) or port (accepting connections)",
+		"services.db.capabilities: only for image services; a run service has the workspace's capabilities",
+		"services.both: give either run (a command in the workspace) or image (a container beside it), not both",
+		"services.neither: give run (a command in the workspace) or image (a container beside it)",
+		"services.loose.image: pin it by digest (name@sha256:…) so the build is reproducible",
+		"services.loose.port: use a port between 1 and 65535",
+		`services.loose.capabilities: "SYS_ADMIN" isn't a capability a service can add`,
 		`warm.services: no service named "cache"`,
 		"workspace.resources.memory: use Mi or Gi, such as 4Gi",
 		`workspace.capabilities: "SYS_ADMIN" isn't a capability a workspace can add`,
@@ -101,6 +117,7 @@ steps:
   pg: {run: apt-get install postgresql}
 services:
   db: {run: postgres, ready: pg_isready}
+  pg: {image: "postgres:17@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", port: 5432, capabilities: [CHOWN]}
 warm: {services: [db], run: seed}
 workspace:
   resources: {cpu: 1.5, memory: 512Mi}
@@ -109,8 +126,11 @@ workspace:
 	if problems != nil {
 		t.Fatal(problems)
 	}
-	rt := d.Runtime()
+	rt := d.Runtime(map[string]string{"pg": "registry/orgs/o/images/pg@sha256:c"})
 	if rt.Workspace.CPUMillicores != 1500 || rt.Workspace.MemoryBytes != 512<<20 || rt.Warm.Run != "seed" || rt.Services["db"].Ready != "pg_isready" {
 		t.Fatalf("%+v", rt)
+	}
+	if pg := rt.Services["pg"]; pg.Image != "registry/orgs/o/images/pg@sha256:c" || pg.Port != 5432 || pg.Capabilities[0] != "CHOWN" {
+		t.Fatalf("image service: %+v", pg)
 	}
 }

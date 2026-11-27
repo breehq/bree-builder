@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
+	"github.com/benjaminwood/bree-builder/internal/images"
 	"github.com/benjaminwood/bree-builder/internal/kube"
 	"github.com/benjaminwood/bree-builder/internal/server"
 	"github.com/benjaminwood/bree-builder/internal/source"
@@ -55,7 +56,8 @@ func main() {
 			BuildKit: *buildkit, PushPrefix: *push, PullPrefix: *pull, CachePrefix: *cache,
 			InsecureRegistries: *insecure, AgentLayer: *agent, Caller: *caller,
 			Store: store, Work: work, Review: review,
-			Git: &gitsource.Fetcher{Hosts: strings.Split(*gitHosts, ","), PlainHTTP: *gitPlain, Store: store, Work: work},
+			Git:    &gitsource.Fetcher{Hosts: strings.Split(*gitHosts, ","), PlainHTTP: *gitPlain, Store: store, Work: work},
+			Images: &images.Copier{Push: *push, Pull: *pull, Insecure: *insecure},
 		}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}

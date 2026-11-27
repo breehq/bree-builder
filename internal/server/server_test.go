@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -22,16 +24,70 @@ func (r reviewer) Review(_ context.Context, token string) (string, error) {
 }
 
 const core = "system:serviceaccount:bree-system:bree-core"
+const org = "01a21950-1316-725b-8c44-feca8da3d291"
 
 func setup(t *testing.T) *httptest.Server {
+	srv, _ := setupWith(t, nil)
+	return srv
+}
+
+func setupWith(t *testing.T, imgs failingCopier) (*httptest.Server, *source.Store) {
+	store := &source.Store{Root: t.TempDir()}
 	srv := httptest.NewServer(New(Config{
 		Caller: core,
-		Store:  &source.Store{Root: t.TempDir()},
+		Store:  store,
 		Work:   t.TempDir(),
 		Review: reviewer{"core-token": core, "other-token": "system:serviceaccount:default:default"},
+		Images: imgs,
 	}).Handler())
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, store
+}
+
+type failingCopier map[string]string
+
+func (f failingCopier) Copy(_ context.Context, _, src string) (string, bool, error) {
+	return "", false, errors.New(f[src])
+}
+
+func TestABuildFailsWhenAServiceImageCantBeCopied(t *testing.T) {
+	image := "postgres:17@sha256:" + strings.Repeat("a", 64)
+	srv, store := setupWith(t, failingCopier{image: "manifest unknown"})
+	def := "version: 0\nbase: debian@sha256:" + strings.Repeat("b", 64) + "\nsteps: {a: {run: x}}\n" +
+		"services: {db: {image: \"" + image + "\", port: 5432}}\n"
+	sum := sha256.Sum256([]byte(def))
+	hash := hex.EncodeToString(sum[:])
+	if err := store.PutBlob(org, hash, strings.NewReader(def)); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := store.PutTree(org, []source.Entry{{Path: ".bree/environments/web.yml", Mode: 0o644, Hash: hash, Size: int64(len(def))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest("POST", srv.URL+"/v0/orgs/"+org+"/builds", strings.NewReader(`{"environment":"web","tree":"`+tree+`","build":"b1"}`))
+	req.Header.Set("Authorization", "Bearer core-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var events []map[string]any
+	dec := json.NewDecoder(resp.Body)
+	for dec.More() {
+		var e map[string]any
+		if err := dec.Decode(&e); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, e)
+	}
+	last := events[len(events)-1]
+	if last["event"] != "failed" || last["message"] != "service db: manifest unknown" {
+		t.Fatalf("events: %v", events)
+	}
+	if step := events[len(events)-2]; step["step"] != "service db" || step["status"] != "failed" {
+		t.Fatalf("events: %v", events)
+	}
 }
 
 func call(t *testing.T, srv *httptest.Server, token, method, path, body string) (int, map[string]any) {

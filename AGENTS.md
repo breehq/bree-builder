@@ -1,6 +1,6 @@
 # AGENTS.md: bree-builder
 
-Builds environments ([ADR 0016](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0016-environment-builds.md)): parses `.bree/environments/*.yml`, compiles each definition to BuildKit LLB, runs it on the organization's BuildKit daemon, and pushes the image. It also fetches git refs into a per-organization source store, stored by content, and reports which environments a commit defines.
+Builds environments ([ADR 0016](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0016-environment-builds.md)): parses `.bree/environments/*.yml`, compiles each definition to BuildKit LLB, runs it on the organization's BuildKit daemon, and pushes the image. It copies image services' images into the organization's registry, and fetches git refs into a per-organization source store, stored by content, and reports which environments a commit defines.
 
 ## Read first
 
@@ -26,6 +26,6 @@ This repo is one project of Bree. The rules that apply to every Bree repo are in
 
 ## Status
 
-Working end to end with the core: parse and validate, fetch a git ref and read the definition from its tree, compile, build with `sh -e` steps, push with a fixed creation time (an unchanged build has the same digest), stream step events, and report the runtime (services, warm stage, resources) for the core's warm stage. Sources by content with a flat tree manifest.
+Working end to end with the core: parse and validate, fetch a git ref and read the definition from its tree, compile, build with `sh -e` steps, push with a fixed creation time (an unchanged build has the same digest), stream step events, copy image services' images into the organization's registry (ADR 0021), and report the runtime (services, warm stage, resources) for the core's warm stage. Sources by content with a flat tree manifest.
 
 Deferred, with what should make us pick each up: the home repo's [docs/deferred.md](https://github.com/benjaminwood/bree/blob/main/docs/deferred.md). For this repo: per-organization daemons, rootless BuildKit, blobs in object storage, trusted-only writes to tool caches, egress for steps through Bree's gateway.
