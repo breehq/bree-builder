@@ -27,7 +27,11 @@ type Copier struct {
 // organization's repository for it, and returns the reference workers pull.
 // It reports whether the image was there already.
 func (c *Copier) Copy(ctx context.Context, org, src string) (pull string, cached bool, err error) {
-	ref, err := name.NewDigest(src)
+	var srcOpts []name.Option
+	if c.Insecure && strings.HasPrefix(src, c.Push+"/") {
+		srcOpts = append(srcOpts, name.Insecure)
+	}
+	ref, err := name.NewDigest(src, srcOpts...)
 	if err != nil {
 		return "", false, fmt.Errorf("%s: %w", src, err)
 	}

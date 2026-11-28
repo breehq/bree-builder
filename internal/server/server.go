@@ -15,14 +15,18 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/benjaminwood/bree-builder/internal/build"
 	"github.com/benjaminwood/bree-builder/internal/compile"
 	"github.com/benjaminwood/bree-builder/internal/digest"
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/kube"
+	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/source"
 	"github.com/benjaminwood/bree-builder/internal/spec"
+	"github.com/benjaminwood/bree-builder/internal/step"
 	"github.com/moby/buildkit/client"
 	"github.com/tonistiigi/fsutil"
 )
@@ -50,6 +54,17 @@ type Config struct {
 	Images interface {
 		Copy(ctx context.Context, org, src string) (pull string, cached bool, err error)
 	}
+	// Engine runs builds on executors instead of BuildKit (ADR 0023).
+	Engine *Engine
+}
+
+// Engine is what builds on executors need.
+type Engine struct {
+	Executors build.Executors
+	Results   *results.Store
+	Images    *build.RegistryImages
+	Inputs    *build.SourceInputs
+	Assembler *build.Assembler
 }
 
 type Server struct{ cfg Config }
@@ -127,6 +142,8 @@ type buildRequest struct {
 	Environment string `json:"environment"`
 	Tree        string `json:"tree"`
 	Build       string `json:"build"`
+	// Trusted builds write tool caches: the core sets it for the default branch.
+	Trusted bool `json:"trusted"`
 }
 
 // build runs one environment build and streams its events as NDJSON. The last
@@ -175,6 +192,15 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 	log := slog.With("org", org, "environment", req.Environment, "build", req.Build, "tree", req.Tree)
 	log.Info("build started")
 
+	if s.cfg.Engine != nil {
+		if err := s.runEngine(r.Context(), org, req, def, ev); err != nil {
+			log.Warn("build failed", "error", err)
+			ev.emit(map[string]any{"event": "failed", "message": err.Error()})
+			return
+		}
+		log.Info("build finished")
+		return
+	}
 	serviceImages, err := s.copyImages(r.Context(), org, def, ev)
 	if err != nil {
 		log.Warn("build failed", "error", err)
@@ -340,9 +366,11 @@ func track(status <-chan *client.SolveStatus, def *spec.Definition, ev *emitter)
 	}
 }
 
+// emitter writes NDJSON events. Steps run concurrently, so writes are serialized.
 type emitter struct {
-	w http.ResponseWriter
-	f http.Flusher
+	mu sync.Mutex
+	w  http.ResponseWriter
+	f  http.Flusher
 }
 
 func newEmitter(w http.ResponseWriter) *emitter {
@@ -353,6 +381,8 @@ func newEmitter(w http.ResponseWriter) *emitter {
 func (e *emitter) emit(v map[string]any) {
 	v["at"] = time.Now().UTC().Format(time.RFC3339Nano)
 	b, _ := json.Marshal(v)
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.w.Write(append(b, '\n'))
 	if e.f != nil {
 		e.f.Flush()
@@ -445,3 +475,96 @@ func reply(w http.ResponseWriter, code int, v any) {
 func fail(w http.ResponseWriter, code int, kind, message string) {
 	reply(w, code, map[string]string{"error": kind, "message": message})
 }
+
+// runEngine builds on executors: every step by key, then the environment's
+// image from their layers, and emits "built" (ADR 0023).
+func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, def *spec.Definition, ev *emitter) error {
+	e := s.cfg.Engine
+	entries, err := s.cfg.Store.Entries(org, req.Tree)
+	if err != nil {
+		return err
+	}
+	for _, name := range sortedNames(def.Steps) {
+		if len(def.Steps[name].Caches) > 0 {
+			ev.emit(map[string]any{"event": "log", "step": name, "line": "[bree] caches aren't supported on executors yet; the step runs without them"})
+		}
+	}
+	b := &build.Build{
+		Org: org, Def: def, Entries: entries, Images: e.Images, Inputs: e.Inputs, Results: e.Results, Executors: e.Executors,
+		ToolCaches: e.Results, Trusted: req.Trusted,
+		Events: func(be build.Event) {
+			switch be.Kind {
+			case "started":
+				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "running"})
+			case "cached":
+				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "cached"})
+			case "done":
+				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "done", "seconds": be.Seconds})
+			case "failed":
+				msg := be.Error
+				if msg == "" {
+					msg = fmt.Sprintf("exited %d", be.Exit)
+				}
+				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "failed", "error": msg})
+			case "log":
+				ev.emit(map[string]any{"event": "log", "step": be.Step, "line": be.Log})
+			}
+		},
+	}
+	out, err := b.Run(ctx)
+	if err != nil {
+		return err
+	}
+
+	var extra []steplayer
+	if def.Warm != nil && len(def.Warm.Inputs) > 0 {
+		visible, _, err := build.MatchInputs(def.Warm.Inputs, entries)
+		if err != nil {
+			return fmt.Errorf("warm inputs: %w", err)
+		}
+		l, err := e.Inputs.Layer(ctx, org, visible)
+		if err != nil {
+			return fmt.Errorf("warm inputs: %w", err)
+		}
+		if l != nil {
+			extra = append(extra, *l)
+		}
+	}
+	if s.cfg.AgentLayer != "" {
+		agent, err := e.Images.Resolve(ctx, org, s.cfg.AgentLayer)
+		if err != nil {
+			return fmt.Errorf("agent layer: %w", err)
+		}
+		extra = append(extra, agent.Layers...)
+	}
+	raw, err := e.Assembler.BaseConfig(ctx, out.Base)
+	if err != nil {
+		return fmt.Errorf("base config: %w", err)
+	}
+	config, err := compile.Plan{Definition: def, AgentLayer: s.cfg.AgentLayer}.Config(raw)
+	if err != nil {
+		return err
+	}
+	services := map[string]build.Image{}
+	dataPaths := map[string]string{}
+	for _, name := range sortedNames(def.Services) {
+		svc := def.Services[name]
+		if svc.Image == "" {
+			continue
+		}
+		img, err := e.Images.Resolve(ctx, org, svc.Image)
+		if err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+		services[name] = img
+		dataPaths[name] = svc.Data
+	}
+	a, err := e.Assembler.Environment(ctx, org, req.Environment, shortBuild(req.Build), out, def.WarmNeeds(), extra, config, services, dataPaths)
+	if err != nil {
+		return err
+	}
+	ev.emit(map[string]any{"event": "built", "image": a.Image, "digest": a.Digest, "runtime": def.Runtime(a.Services)})
+	return nil
+}
+
+type steplayer = step.Layer

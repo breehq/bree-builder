@@ -18,7 +18,7 @@ import (
 )
 
 // Rules changes whenever the same inputs would build a different image.
-const Rules = "bree-build-1"
+const Rules = "bree-build-2"
 
 // Definitions is where a tree's environment definitions live.
 const Definitions = ".bree/environments/"
@@ -99,10 +99,10 @@ func Inputs(text []byte) []string {
 		}
 	}
 	for _, s := range def.Steps {
-		add(s.Inputs)
+		add(s.Inputs.Keyed())
 	}
 	if def.Warm != nil {
-		add(def.Warm.Inputs)
+		add(def.Warm.Inputs.Keyed())
 	}
 	sort.Strings(all)
 	return all

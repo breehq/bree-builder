@@ -13,9 +13,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/benjaminwood/bree-builder/internal/build"
+	"github.com/benjaminwood/bree-builder/internal/executors"
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/images"
 	"github.com/benjaminwood/bree-builder/internal/kube"
+	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/server"
 	"github.com/benjaminwood/bree-builder/internal/source"
 )
@@ -32,10 +35,29 @@ func main() {
 	state := flag.String("state-dir", "/var/lib/bree-builder", "sources and scratch space")
 	gitHosts := flag.String("git-hosts", "github.com", "comma-separated hosts repositories are fetched from")
 	gitPlain := flag.Bool("git-plain-http", false, "allow fetching repositories over plain HTTP (dev only)")
+	engine := flag.String("engine", "buildkit", "what runs steps: buildkit, or executors (ADR 0023)")
+	execImage := flag.String("executor-image", "", "bree-executor's image")
+	execNS := flag.String("executor-namespace", "bree-system", "namespace executor pods run in")
+	execState := flag.String("executor-state-dir", "/var/lib/bree/executors", "node directory holding each organization's executor cache")
+	execMax := flag.Int("executor-max-per-org", 1, "executors an organization may have at once")
+	execIdle := flag.Duration("executor-idle", 10*time.Minute, "how long an idle executor is kept")
+	execCPU := flag.String("executor-cpu", "", "CPU an executor pod requests")
+	execMem := flag.String("executor-memory", "", "memory an executor pod requests")
+	execTier := flag.String("executor-tier", "privileged", "how executor pods are isolated")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("component", "bree-builder"))
-	for name, v := range map[string]string{"buildkit": *buildkit, "push-prefix": *push, "pull-prefix": *pull, "cache-prefix": *cache, "agent-layer": *agent} {
+	required := map[string]string{"push-prefix": *push, "pull-prefix": *pull, "agent-layer": *agent}
+	switch *engine {
+	case "buildkit":
+		required["buildkit"], required["cache-prefix"] = *buildkit, *cache
+	case "executors":
+		required["executor-image"] = *execImage
+	default:
+		slog.Error("unknown engine", "engine", *engine)
+		os.Exit(2)
+	}
+	for name, v := range required {
 		if v == "" {
 			slog.Error("missing flag", "flag", name)
 			os.Exit(2)
@@ -50,15 +72,40 @@ func main() {
 	os.MkdirAll(work, 0o700)
 	store := &source.Store{Root: filepath.Join(*state, "sources")}
 
+	copier := &images.Copier{Push: *push, Pull: *pull, Insecure: *insecure}
+	cfg := server.Config{
+		BuildKit: *buildkit, PushPrefix: *push, PullPrefix: *pull, CachePrefix: *cache,
+		InsecureRegistries: *insecure, AgentLayer: *agent, Caller: *caller,
+		Store: store, Work: work, Review: review,
+		Git:    &gitsource.Fetcher{Hosts: strings.Split(*gitHosts, ","), PlainHTTP: *gitPlain, Store: store, Work: work},
+		Images: copier,
+	}
+	if *engine == "executors" {
+		kc, err := kube.NewClient()
+		if err != nil {
+			slog.Error("no Kubernetes client", "error", err)
+			os.Exit(1)
+		}
+		steps := &results.Store{Prefix: *push + "/orgs", Insecure: *insecure}
+		execArgs := []string{"--registry-prefix=" + *push + "/orgs"}
+		if *insecure {
+			execArgs = append(execArgs, "--insecure-registry")
+		}
+		cfg.Engine = &server.Engine{
+			Executors: &executors.Pool{Kube: kc, Log: slog.Default(), Cfg: executors.Config{
+				Namespace: *execNS, Image: *execImage, Tier: executors.Tier(*execTier), Args: execArgs,
+				StateDir: *execState, MaxPerOrg: *execMax, IdleTTL: *execIdle, CPU: *execCPU, Memory: *execMem,
+			}},
+			Results:   steps,
+			Images:    &build.RegistryImages{Copier: copier, Steps: steps},
+			Inputs:    &build.SourceInputs{Sources: store, Blobs: steps, Dir: filepath.Join(work, "inputs")},
+			Assembler: &build.Assembler{Steps: steps, Push: *push, Pull: *pull, Insecure: *insecure},
+		}
+	}
+
 	srv := &http.Server{
-		Addr: *listen,
-		Handler: server.New(server.Config{
-			BuildKit: *buildkit, PushPrefix: *push, PullPrefix: *pull, CachePrefix: *cache,
-			InsecureRegistries: *insecure, AgentLayer: *agent, Caller: *caller,
-			Store: store, Work: work, Review: review,
-			Git:    &gitsource.Fetcher{Hosts: strings.Split(*gitHosts, ","), PlainHTTP: *gitPlain, Store: store, Work: work},
-			Images: &images.Copier{Push: *push, Pull: *pull, Insecure: *insecure},
-		}).Handler(),
+		Addr:              *listen,
+		Handler:           server.New(cfg).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -69,7 +116,7 @@ func main() {
 		defer cancel()
 		srv.Shutdown(shutdown)
 	}()
-	slog.Info("serving", "address", *listen, "buildkit", *buildkit)
+	slog.Info("serving", "address", *listen, "engine", *engine)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		slog.Error("serve failed", "error", err)
 		os.Exit(1)

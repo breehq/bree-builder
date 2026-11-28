@@ -1,0 +1,22 @@
+FROM golang:1.26 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags=-s -o /bree-executor ./cmd/bree-executor
+
+FROM debian:bookworm-slim
+ARG TARGETARCH=amd64
+ARG RUNC_VERSION=v1.5.3
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl nftables \
+ && case "$TARGETARCH" in \
+      amd64) sum=50dcc0b257d724fe07f3852c2dda52340223f038227c7572644eec870741223e ;; \
+      arm64) sum=07b52aee923cc432c38fe4fb6809a08fc6471994efed650af3635350588a20be ;; \
+      *) echo "no runc for $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /usr/local/bin/runc "https://github.com/opencontainers/runc/releases/download/${RUNC_VERSION}/runc.${TARGETARCH}" \
+ && echo "$sum  /usr/local/bin/runc" | sha256sum -c - \
+ && chmod 0755 /usr/local/bin/runc \
+ && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+COPY --from=build /bree-executor /usr/local/bin/bree-executor
+ENTRYPOINT ["/usr/local/bin/bree-executor"]

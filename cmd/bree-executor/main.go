@@ -1,0 +1,108 @@
+// bree-executor runs build steps for one organization (ADR 0023). The
+// builder creates it as a pod and calls its API. Run as "bree-executor init"
+// it's the first process of a step container instead.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/benjaminwood/bree-builder/internal/cache"
+	"github.com/benjaminwood/bree-builder/internal/executor"
+	"github.com/benjaminwood/bree-builder/internal/layer"
+	"github.com/benjaminwood/bree-builder/internal/overlay"
+	"github.com/benjaminwood/bree-builder/internal/results"
+	"github.com/benjaminwood/bree-builder/internal/sandbox"
+	"github.com/benjaminwood/bree-builder/internal/step"
+	"github.com/benjaminwood/bree-builder/internal/stepnet"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "init" {
+		sandbox.Init()
+	}
+	listen := flag.String("listen", ":8080", "address of the API")
+	root := flag.String("root", "/var/lib/bree-executor", "state: the layer cache, step work and runc's state")
+	org := flag.String("org", "", "the organization this executor is leased to")
+	tokenFile := flag.String("token-file", "", "file holding the bearer token the builder calls with")
+	registry := flag.String("registry-prefix", "", "registry prefix holding organizations' repositories")
+	insecure := flag.Bool("insecure-registry", false, "reach the registry over plain HTTP (dev only)")
+	budget := flag.Int64("cache-budget", 50<<30, "bytes of extracted layers to keep")
+	cidr := flag.String("step-cidr", "10.88.0.0/16", "range step networks are cut from")
+	runc := flag.String("runc", "runc", "runc's path")
+	slots := flag.Int("slots", 1, "steps run at once")
+	flag.Parse()
+
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("org", *org)
+	if err := run(log, *listen, *root, *org, *tokenFile, *registry, *insecure, *budget, *cidr, *runc, *slots); err != nil {
+		log.Error("executor stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecure bool, budget int64, cidr, runc string, slots int) error {
+	if org == "" || tokenFile == "" || registry == "" {
+		return errors.New("-org, -token-file and -registry-prefix are required")
+	}
+	token, err := os.ReadFile(tokenFile)
+	if err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+	// Run-time state belongs to the previous process; the cache outlives it.
+	for _, d := range []string{"work", "bundles", "runc", "netns"} {
+		if err := os.RemoveAll(filepath.Join(root, d)); err != nil {
+			return err
+		}
+	}
+	userxattr := overlay.UserNamespaced()
+	whiteouts, err := layer.Probe(root)
+	if err != nil {
+		return err
+	}
+	c, err := cache.Open(filepath.Join(root, "cache"), whiteouts, budget)
+	if err != nil {
+		return err
+	}
+	pool, err := stepnet.NewPool(filepath.Join(root, "netns"), cidr)
+	if err != nil {
+		return err
+	}
+	store := &results.Store{Prefix: registry, Insecure: insecure}
+	runner := &step.Runner{
+		Cache: c, Net: pool, Blobs: store, Work: filepath.Join(root, "work"), Init: self,
+		Runtime:   &sandbox.Runtime{Binary: runc, State: filepath.Join(root, "runc"), Bundles: filepath.Join(root, "bundles")},
+		UserXattr: userxattr, Whiteouts: whiteouts, Resolv: "/etc/resolv.conf",
+	}
+	srv := &executor.Server{Org: org, Token: strings.TrimSpace(string(token)), Runner: runner, Cache: c, Slots: slots, Log: log}
+	log.Info("executor ready", "listen", listen, "whiteouts", whiteouts.String(), "userxattr", userxattr)
+
+	hs := &http.Server{Addr: listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(shutdown)
+	}()
+	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}

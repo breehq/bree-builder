@@ -81,7 +81,7 @@ func (p Plan) Build(ctx context.Context, c gwclient.Client) (*gwclient.Result, e
 		all = append(all, layers[name])
 	}
 	if d.Warm != nil && len(d.Warm.Inputs) > 0 {
-		inputs := llb.Scratch().File(llb.Copy(p.source(d.Warm.Inputs), "/", Workdir+"/", copyInfo()),
+		inputs := llb.Scratch().File(llb.Copy(p.source(d.Warm.Inputs.Patterns()), "/", Workdir+"/", copyInfo()),
 			llb.WithCustomName(WarmInputsVertex))
 		all = append(all, inputs)
 	}
@@ -120,7 +120,7 @@ func (p Plan) step(base llb.State, name string, s spec.Step, layers map[string]l
 	}
 	work := root.File(llb.Mkdir(Workdir, 0o755, llb.WithParents(true)), llb.WithCustomName("workdir of "+name))
 	if len(s.Inputs) > 0 {
-		work = work.File(llb.Copy(p.source(s.Inputs), "/", Workdir+"/", copyInfo()), llb.WithCustomName("inputs of "+name))
+		work = work.File(llb.Copy(p.source(s.Inputs.Patterns()), "/", Workdir+"/", copyInfo()), llb.WithCustomName("inputs of "+name))
 	}
 
 	opts := []llb.RunOption{
@@ -239,3 +239,7 @@ func sortedKeys[V any](m map[string]V) []string {
 	sort.Strings(keys)
 	return keys
 }
+
+// Config is the environment image's config derived from the base image's raw
+// config, for builds that assemble images without BuildKit (ADR 0023).
+func (p Plan) Config(raw []byte) ([]byte, error) { return p.config(raw) }

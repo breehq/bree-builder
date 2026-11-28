@@ -1,0 +1,341 @@
+// Package executors runs executor pods for organizations (ADR 0023): created
+// when a step needs one, leased to one organization, and deleted once idle,
+// so an organization with nothing to build has none.
+package executors
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/benjaminwood/bree-builder/internal/build"
+	"github.com/benjaminwood/bree-builder/internal/executor"
+	"github.com/benjaminwood/bree-builder/internal/kube"
+	"github.com/benjaminwood/bree-builder/internal/step"
+)
+
+// Tier is how executor pods are isolated.
+type Tier string
+
+const (
+	// Privileged pods share the node's kernel: one organization's install.
+	Privileged Tier = "privileged"
+)
+
+// Config describes the executor pods to run.
+type Config struct {
+	Namespace string
+	Image     string
+	Tier      Tier
+	// Args are passed to every executor, after the organization's own.
+	Args []string
+	// StateDir is the node directory holding each organization's cache.
+	StateDir string
+	// MaxPerOrg bounds an organization's executors.
+	MaxPerOrg int
+	// IdleTTL is how long an executor waits for work before it's deleted.
+	IdleTTL time.Duration
+	CPU     string
+	Memory  string
+}
+
+// Pool creates and reuses executor pods.
+type Pool struct {
+	Kube *kube.Client
+	Cfg  Config
+	Log  *slog.Logger
+
+	mu    sync.Mutex
+	pods  map[string]*pod
+	start sync.Once
+}
+
+type pod struct {
+	name, org, token, addr string
+	inUse                  int
+	ready                  bool
+	lastUsed               time.Time
+}
+
+// Acquire returns an executor of org with a free slot, creating one if none
+// is free and the organization has room for another.
+func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(), error) {
+	p.start.Do(func() { go p.reap() })
+	if p.Cfg.Tier != Privileged {
+		return nil, nil, fmt.Errorf("isolation tier %q isn't built yet", p.Cfg.Tier)
+	}
+	for {
+		p.mu.Lock()
+		if p.pods == nil {
+			p.pods = map[string]*pod{}
+		}
+		var pending *pod
+		count := 0
+		for _, e := range p.pods {
+			if e.org != org {
+				continue
+			}
+			count++
+			if e.ready && e.inUse == 0 {
+				e.inUse++
+				e.lastUsed = time.Now()
+				p.mu.Unlock()
+				return p.client(e), p.releaser(e), nil
+			}
+			if !e.ready {
+				pending = e
+			}
+		}
+		if pending == nil && count < max(p.Cfg.MaxPerOrg, 1) {
+			e := &pod{org: org}
+			e.name = "bree-exec-" + randHex(6)
+			p.pods[e.name] = e
+			p.mu.Unlock()
+			if err := p.create(ctx, e); err != nil {
+				p.mu.Lock()
+				delete(p.pods, e.name)
+				p.mu.Unlock()
+				_ = p.delete(context.Background(), e.name)
+				return nil, nil, err
+			}
+			continue
+		}
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func (p *Pool) releaser(e *pod) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			e.inUse--
+			e.lastUsed = time.Now()
+			p.mu.Unlock()
+		})
+	}
+}
+
+func (p *Pool) create(ctx context.Context, e *pod) error {
+	e.token = randHex(32)
+	ns := p.Cfg.Namespace
+	labels := map[string]string{"app": "bree-executor", "bree.dev/org": e.org}
+	secret := map[string]any{
+		"apiVersion": "v1", "kind": "Secret",
+		"metadata":   map[string]any{"name": e.name, "labels": labels},
+		"stringData": map[string]string{"token": e.token},
+	}
+	if err := p.Kube.Do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/secrets", secret, nil); err != nil {
+		return fmt.Errorf("creating executor secret: %w", err)
+	}
+	args := append([]string{
+		"--org=" + e.org,
+		"--token-file=/etc/bree-executor/token",
+		"--root=/var/lib/bree-executor",
+	}, p.Cfg.Args...)
+	resources := map[string]any{}
+	if p.Cfg.CPU != "" || p.Cfg.Memory != "" {
+		req := map[string]string{}
+		if p.Cfg.CPU != "" {
+			req["cpu"] = p.Cfg.CPU
+		}
+		if p.Cfg.Memory != "" {
+			req["memory"] = p.Cfg.Memory
+		}
+		resources["requests"] = req
+	}
+	spec := map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{"name": e.name, "labels": labels},
+		"spec": map[string]any{
+			"automountServiceAccountToken":  false,
+			"enableServiceLinks":            false,
+			"restartPolicy":                 "Never",
+			"terminationGracePeriodSeconds": 30,
+			// One per organization per node: executors on a node share its cache directory.
+			"affinity": map[string]any{"podAntiAffinity": map[string]any{
+				"requiredDuringSchedulingIgnoredDuringExecution": []any{map[string]any{
+					"labelSelector": map[string]any{"matchLabels": map[string]string{"app": "bree-executor", "bree.dev/org": e.org}},
+					"topologyKey":   "kubernetes.io/hostname",
+				}},
+			}},
+			"containers": []any{map[string]any{
+				"name": "executor", "image": p.Cfg.Image, "args": args,
+				"ports":           []any{map[string]any{"containerPort": 8080, "name": "api"}},
+				"securityContext": map[string]any{"privileged": true},
+				"readinessProbe":  map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": 8080}, "periodSeconds": 1},
+				"resources":       resources,
+				"volumeMounts": []any{
+					map[string]any{"name": "token", "mountPath": "/etc/bree-executor", "readOnly": true},
+					map[string]any{"name": "state", "mountPath": "/var/lib/bree-executor"},
+				},
+			}},
+			"volumes": []any{
+				map[string]any{"name": "token", "secret": map[string]any{"secretName": e.name}},
+				map[string]any{"name": "state", "hostPath": map[string]any{"path": strings.TrimRight(p.Cfg.StateDir, "/") + "/" + e.org, "type": "DirectoryOrCreate"}},
+			},
+		},
+	}
+	if err := p.Kube.Do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", spec, nil); err != nil {
+		return fmt.Errorf("creating executor pod: %w", err)
+	}
+	p.Log.Info("executor created", "org", e.org, "pod", e.name)
+	deadline := time.Now().Add(3 * time.Minute)
+	for {
+		var got struct {
+			Status struct {
+				Phase      string `json:"phase"`
+				PodIP      string `json:"podIP"`
+				Conditions []struct {
+					Type, Status string
+				} `json:"conditions"`
+			} `json:"status"`
+		}
+		if err := p.Kube.Do(ctx, http.MethodGet, "/api/v1/namespaces/"+ns+"/pods/"+e.name, nil, &got); err != nil {
+			return err
+		}
+		for _, c := range got.Status.Conditions {
+			if c.Type == "Ready" && c.Status == "True" && got.Status.PodIP != "" {
+				p.mu.Lock()
+				e.addr = "http://" + got.Status.PodIP + ":8080"
+				e.ready = true
+				p.mu.Unlock()
+				return nil
+			}
+		}
+		if got.Status.Phase == "Failed" || got.Status.Phase == "Succeeded" {
+			return fmt.Errorf("executor %s stopped before it was ready", e.name)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("executor %s wasn't ready after 3 minutes", e.name)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (p *Pool) delete(ctx context.Context, name string) error {
+	ns := p.Cfg.Namespace
+	err1 := p.Kube.Do(ctx, http.MethodDelete, "/api/v1/namespaces/"+ns+"/pods/"+name, nil, nil)
+	err2 := p.Kube.Do(ctx, http.MethodDelete, "/api/v1/namespaces/"+ns+"/secrets/"+name, nil, nil)
+	if kube.IsNotFound(err1) {
+		err1 = nil
+	}
+	if kube.IsNotFound(err2) {
+		err2 = nil
+	}
+	return errors.Join(err1, err2)
+}
+
+// reap deletes executors that have been idle longer than the TTL, and those
+// this builder doesn't know, such as ones a restart orphaned.
+func (p *Pool) reap() {
+	ttl := p.Cfg.IdleTTL
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	for {
+		time.Sleep(min(ttl/2, 30*time.Second))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		var list struct {
+			Items []struct {
+				Metadata struct{ Name string } `json:"metadata"`
+			} `json:"items"`
+		}
+		err := p.Kube.Do(ctx, http.MethodGet, "/api/v1/namespaces/"+p.Cfg.Namespace+"/pods?labelSelector=app%3Dbree-executor", nil, &list)
+		if err != nil {
+			p.Log.Warn("listing executors", "error", err)
+			cancel()
+			continue
+		}
+		for _, item := range list.Items {
+			name := item.Metadata.Name
+			p.mu.Lock()
+			e, known := p.pods[name]
+			idle := known && e.ready && e.inUse == 0 && time.Since(e.lastUsed) > ttl
+			if idle {
+				delete(p.pods, name)
+			}
+			p.mu.Unlock()
+			if idle || !known {
+				p.Log.Info("executor deleted", "pod", name, "idle", idle)
+				if err := p.delete(ctx, name); err != nil {
+					p.Log.Warn("deleting executor", "pod", name, "error", err)
+				}
+			}
+		}
+		cancel()
+	}
+}
+
+func (p *Pool) client(e *pod) build.Executor { return &client{addr: e.addr, token: e.token} }
+
+// client calls one executor's API.
+type client struct{ addr, token string }
+
+func (c *client) Run(ctx context.Context, req step.Request, log func(string)) (step.Result, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return step.Result{}, err
+	}
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, c.addr+"/v1/steps", bytes.NewReader(body))
+	if err != nil {
+		return step.Result{}, err
+	}
+	hr.Header.Set("Authorization", "Bearer "+c.token)
+	hr.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(hr)
+	if err != nil {
+		return step.Result{}, fmt.Errorf("executor: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(resp.Body)
+		return step.Result{}, fmt.Errorf("executor: %s: %s", resp.Status, strings.TrimSpace(b.String()))
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64*1024), 4<<20)
+	for sc.Scan() {
+		var e executor.Event
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			return step.Result{}, fmt.Errorf("executor: %w", err)
+		}
+		switch {
+		case e.Result != nil:
+			return *e.Result, nil
+		case e.Error != "":
+			return step.Result{}, errors.New(e.Error)
+		case e.Log != "":
+			log(e.Log)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return step.Result{}, fmt.Errorf("executor: %w", err)
+	}
+	return step.Result{}, errors.New("executor: the stream ended without a result")
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}

@@ -1,6 +1,6 @@
 // Package spec parses and validates environment definitions,
-// `.bree/environments/<name>.yml` (format v0; see the home repo's
-// docs/reference/environment-definitions.md).
+// `.bree/environments/<name>.yml` (formats 0 and 1; see the home repo's
+// docs/reference/environment-definitions.md and ADR 0023).
 package spec
 
 import (
@@ -30,11 +30,78 @@ type Definition struct {
 type Step struct {
 	Run     string            `yaml:"run"`
 	Needs   []string          `yaml:"needs"`
-	Inputs  []string          `yaml:"inputs"`
+	Inputs  Inputs            `yaml:"inputs"`
 	Env     map[string]string `yaml:"env"`
 	Caches  map[string]string `yaml:"caches"`
 	Network *bool             `yaml:"network"`
 	Timeout string            `yaml:"timeout"`
+	// Services run beside the step (version 1).
+	Services []string `yaml:"services"`
+	Outputs  *Outputs `yaml:"outputs"`
+	// ToolCache names an incremental cache: a step that reruns starts from
+	// what it left last time (version 1).
+	ToolCache string `yaml:"tool-cache"`
+}
+
+// Outputs says what a step's layer leaves out (version 1).
+type Outputs struct {
+	Exclude []string `yaml:"exclude"`
+}
+
+// Input is a pattern of source files a step sees. Key false keeps them out of
+// the step's key: they're on disk, but changing them doesn't rerun it.
+type Input struct {
+	Path string `yaml:"path"`
+	Key  *bool  `yaml:"key"`
+}
+
+// Keyed reports whether the input is part of the key.
+func (i Input) Keyed() bool { return i.Key == nil || *i.Key }
+
+// UnmarshalYAML takes a pattern, or {path, key}.
+func (i *Input) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		return n.Decode(&i.Path)
+	}
+	type plain Input
+	var p plain
+	if err := n.Decode(&p); err != nil {
+		return err
+	}
+	*i = Input(p)
+	return nil
+}
+
+// Inputs are a step's input patterns, in order: later patterns win.
+type Inputs []Input
+
+// Patterns are every pattern: what's on disk.
+func (in Inputs) Patterns() []string {
+	out := make([]string, 0, len(in))
+	for _, i := range in {
+		out = append(out, i.Path)
+	}
+	return out
+}
+
+// Keyed are the patterns in the key.
+func (in Inputs) Keyed() []string {
+	var out []string
+	for _, i := range in {
+		if i.Keyed() {
+			out = append(out, i.Path)
+		}
+	}
+	return out
+}
+
+func (in Inputs) structured() bool {
+	for _, i := range in {
+		if i.Key != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // Service is a long-running process of the workspace: a command run in it
@@ -48,13 +115,16 @@ type Service struct {
 	Capabilities []string          `yaml:"capabilities"`
 	Ready        string            `yaml:"ready"`
 	Port         int               `yaml:"port"`
+	// Data is an image service's data directory, kept by steps that run it
+	// (version 1).
+	Data string `yaml:"data"`
 }
 
 type Warm struct {
 	Needs    []string `yaml:"needs"`
 	Services []string `yaml:"services"`
 	Run      string   `yaml:"run"`
-	Inputs   []string `yaml:"inputs"`
+	Inputs   Inputs   `yaml:"inputs"`
 }
 
 type Workspace struct {
@@ -120,8 +190,13 @@ func (d *Definition) Validate() []Problem {
 		ps = append(ps, Problem{Path: path, Message: fmt.Sprintf(format, args...)})
 	}
 
-	if d.Version != 0 {
-		add("version", "unsupported version %d; this builder reads version 0", d.Version)
+	if d.Version != 0 && d.Version != 1 {
+		add("version", "unsupported version %d; this builder reads versions 0 and 1", d.Version)
+	}
+	v1 := func(p string, used bool, what string) {
+		if used && d.Version < 1 {
+			add(p, "%s needs version: 1", what)
+		}
 	}
 	switch {
 	case d.Base == "":
@@ -150,6 +225,25 @@ func (d *Definition) Validate() []Problem {
 			}
 		}
 		checkInputs(s.Inputs, p+".inputs", add)
+		v1(p+".inputs", s.Inputs.structured(), "an input with key")
+		v1(p+".services", len(s.Services) > 0, "running services in a step")
+		v1(p+".outputs", s.Outputs != nil, "outputs")
+		v1(p+".tool-cache", s.ToolCache != "", "tool-cache")
+		if s.ToolCache != "" && !ValidName(s.ToolCache) {
+			add(p+".tool-cache", "tool cache names use lowercase letters, digits and dashes (up to 40)")
+		}
+		for _, svc := range s.Services {
+			if _, ok := d.Services[svc]; !ok {
+				add(p+".services", "no service named %q", svc)
+			}
+		}
+		if s.Outputs != nil {
+			for _, e := range s.Outputs.Exclude {
+				if e == "" || strings.Contains("/"+strings.TrimPrefix(e, "/")+"/", "/../") {
+					add(p+".outputs.exclude", "%q: give a path in the step's file system", e)
+				}
+			}
+		}
 		checkEnv(s.Env, p+".env", add)
 		for _, c := range sortedKeys(s.Caches) {
 			if !ValidName(c) {
@@ -206,6 +300,14 @@ func (d *Definition) Validate() []Problem {
 			}
 		}
 		checkEnv(s.Env, p+".env", add)
+		v1(p+".data", s.Data != "", "data")
+		if s.Data != "" {
+			if !image {
+				add(p+".data", "only image services keep data; a run service's files are the step's")
+			} else if !path.IsAbs(s.Data) {
+				add(p+".data", "the path must be absolute")
+			}
+		}
 	}
 	if w := d.Warm; w != nil {
 		for _, n := range w.Needs {
@@ -242,8 +344,9 @@ func checkEnv(env map[string]string, p string, add func(string, string, ...any))
 	}
 }
 
-func checkInputs(inputs []string, p string, add func(string, string, ...any)) {
-	for _, in := range inputs {
+func checkInputs(inputs Inputs, p string, add func(string, string, ...any)) {
+	for _, i := range inputs {
+		in := i.Path
 		pattern := strings.TrimPrefix(in, "!")
 		switch {
 		case pattern == "":

@@ -1,6 +1,6 @@
 # AGENTS.md: bree-builder
 
-Builds environments ([ADR 0016](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0016-environment-builds.md)): parses `.bree/environments/*.yml`, compiles each definition to BuildKit LLB, runs it on the organization's BuildKit daemon, and pushes the image. It copies image services' images into the organization's registry, and stores sources (git refs it fetches, and archives of task workspaces) in a per-organization store, by content. For each source it reports the environments it defines and each one's digest: what its build reads (ADR 0022).
+Builds environments ([ADRs 0016](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0016-environment-builds.md) and [0023](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0023-build-executor.md)): parses `.bree/environments/*.yml`, runs each step by key on executor pods it creates for the organization, and assembles the image from their layers. `bree-executor`, the program those pods run, lives here too. It copies image services' images into the organization's registry, and stores sources (git refs it fetches, and archives of task workspaces) in a per-organization store, by content. For each source it reports the environments it defines and each one's digest: what its build reads (ADR 0022).
 
 ## Read first
 
@@ -12,7 +12,7 @@ This repo is one project of Bree. The rules that apply to every Bree repo are in
 ## Scope
 
 - **Only bree-core calls it,** with its service-account token, which the builder checks by TokenReview. The builder never calls Substrate; the core turns images into templates and warm tags.
-- **It's BuildKit's only client.** Tenants never reach a daemon or choose a frontend.
+- **Executors are the builder's alone.** It creates them, gives each a token, and is the only caller of their API. An executor runs one organization's steps and refuses others'.
 - **Everything is scoped per organization:** sources, cache mounts, registry repositories. Nothing built for one organization can satisfy another's.
 - **Builds receive no secrets.** A step that needs a credential gets it through the egress gateway.
 
@@ -21,11 +21,17 @@ This repo is one project of Bree. The rules that apply to every Bree repo are in
 - Go. `go test ./...`; before committing, `CGO_ENABLED=1 go test -race ./...`.
 - `internal/spec` is the one parser for environment definitions. Change it with the format reference in the home repo.
 - `internal/digest` names what an environment is built from: its definition, the files its inputs match, the agent layer and `digest.Rules`. Change `Rules` whenever the same inputs would build a different image, and widen the digest whenever a build starts reading something new.
-- `internal/compile` builds the LLB. A step's layer is a diff of what it changed; parents come through content-keyed copies so keys follow content.
+- `internal/build` walks the step graph: keys, results in the registry (`internal/results`), tool caches, executors (`internal/executors`), and image assembly. `internal/compile` is the BuildKit engine, still selectable with `--engine=buildkit` until it's removed.
+- The executor: `internal/layer` (OCI layers to and from overlay directories, whiteouts both ways, extraction confined with `openat2`), `internal/overlay` (the kernel's mount API), `internal/sandbox` (runc and the container's init), `internal/stepnet` (a network namespace per step), `internal/cache` (extracted layers per organization), `internal/step` (one step's lifecycle), `internal/executor` (its API), `cmd/bree-executor`.
+- The executor's tests need a privileged pod: build them with `CGO_ENABLED=0 go test -c`, copy them into one, and run them with `BREE_OVERLAY_TEST_DIR`, `BREE_SANDBOX_TEST_DIR` or `BREE_STEP_TEST_DIR` set to a directory on a real file system (not the container's overlay). Without those they skip.
 - `deploy/bree-builder.yaml` is the deployment; the home repo's `bin/dev builder` builds and deploys it.
 - Log JSON with the organization, environment, build and tree (ADR 0015). Never log a secret.
 
 ## Status
+
+Executors (ADR 0023): steps with services and service data, keys with unkeyed inputs, tool caches, executor pods leased per organization and deleted when idle, images assembled from registry layers. Version 0 definitions build on them too (the dev smoke). Step containers run with the default seccomp profile, and only the builder may reach an executor's API. Not yet: the `vm` isolation tier, executor egress through Bree's gateway, garbage collection in the registry. Removing BuildKit is pending.
+
+Before executors:
 
 Working end to end with the core: parse and validate, fetch a git ref and read the definition from its tree, compile, build with `sh -e` steps, push with a fixed creation time (an unchanged build has the same digest), stream step events, copy image services' images into the organization's registry (ADR 0021), and report the runtime (services, warm stage, resources) for the core's warm stage. Sources by content with a flat tree manifest, from git or from a workspace archive, with each environment's digest.
 

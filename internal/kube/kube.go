@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -69,4 +70,73 @@ func (k *InCluster) Review(ctx context.Context, token string) (string, error) {
 		return "", fmt.Errorf("token rejected (%d): %s", resp.StatusCode, r.Status.Error)
 	}
 	return r.Status.User.Username, nil
+}
+
+// Client calls the Kubernetes API as the pod's service account.
+type Client struct{ http *http.Client }
+
+// NewClient returns a client for the API server the pod runs under.
+func NewClient() (*Client, error) {
+	ca, err := os.ReadFile(sa + "/ca.crt")
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca)
+	return &Client{http: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}}, nil
+}
+
+// APIError is a response from the API server other than success.
+type APIError struct {
+	Status  int
+	Message string
+}
+
+func (e *APIError) Error() string { return fmt.Sprintf("kubernetes: %d: %s", e.Status, e.Message) }
+
+// IsNotFound reports whether err is the API server's 404.
+func IsNotFound(err error) bool {
+	var e *APIError
+	return errors.As(err, &e) && e.Status == http.StatusNotFound
+}
+
+// Do sends body as JSON to path and decodes the response into out.
+func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
+	own, err := os.ReadFile(sa + "/token")
+	if err != nil {
+		return err
+	}
+	var rdr *bytes.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rdr = bytes.NewReader(b)
+	} else {
+		rdr = bytes.NewReader(nil)
+	}
+	host := os.Getenv("KUBERNETES_SERVICE_HOST") + ":" + os.Getenv("KUBERNETES_SERVICE_PORT")
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+host+path, rdr)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(own)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		var status struct {
+			Message string `json:"message"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&status)
+		return &APIError{Status: resp.StatusCode, Message: status.Message}
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
 }
