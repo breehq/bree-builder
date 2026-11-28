@@ -37,6 +37,8 @@ type Cache struct {
 	Whiteouts layer.Whiteouts
 	// Budget is the bytes of extracted layers to keep; 0 keeps everything.
 	Budget int64
+	// MaxAge evicts unleased layers unused for longer; 0 keeps them.
+	MaxAge time.Duration
 
 	mu      sync.Mutex
 	entries map[string]*entry
@@ -227,7 +229,7 @@ func (c *Cache) place(org, id, staged string, size int64) error {
 // Collect evicts unleased entries, least recently used first, until the
 // cache is within its budget.
 func (c *Cache) Collect() {
-	if c.Budget <= 0 {
+	if c.Budget <= 0 && c.MaxAge <= 0 {
 		return
 	}
 	c.mu.Lock()
@@ -242,8 +244,10 @@ func (c *Cache) Collect() {
 	sort.Slice(idle, func(i, j int) bool { return idle[i].used.Before(idle[j].used) })
 	var evict []*entry
 	for _, e := range idle {
-		if total <= c.Budget {
-			break
+		old := c.MaxAge > 0 && time.Since(e.used) > c.MaxAge
+		over := c.Budget > 0 && total > c.Budget
+		if !old && !over {
+			continue
 		}
 		total -= e.size
 		delete(c.entries, e.org+"/"+e.diffID)

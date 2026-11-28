@@ -41,6 +41,7 @@ func main() {
 	registry := flag.String("registry-prefix", "", "registry prefix holding organizations' repositories")
 	insecure := flag.Bool("insecure-registry", false, "reach the registry over plain HTTP (dev only)")
 	budget := flag.Int64("cache-budget", 50<<30, "bytes of extracted layers to keep")
+	maxAge := flag.Duration("cache-max-age", 14*24*time.Hour, "how long an extracted layer nothing uses is kept")
 	cidr := flag.String("step-cidr", "10.88.0.0/16", "range step networks are cut from")
 	runc := flag.String("runc", "runc", "runc's path")
 	slots := flag.Int("slots", 1, "steps run at once")
@@ -55,7 +56,7 @@ func main() {
 		log.Error("bad network flags", "error", err)
 		os.Exit(2)
 	}
-	if err := run(log, *listen, *root, *org, *tokenFile, *registry, *insecure, *budget, *cidr, *runc, *slots, net); err != nil {
+	if err := run(log, *listen, *root, *org, *tokenFile, *registry, *insecure, *budget, *maxAge, *cidr, *runc, *slots, net); err != nil {
 		log.Error("executor stopped", "error", err)
 		os.Exit(1)
 	}
@@ -98,7 +99,7 @@ func splitList(s string) []string {
 	return out
 }
 
-func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecure bool, budget int64, cidr, runc string, slots int, nf netFlags) error {
+func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecure bool, budget int64, maxAge time.Duration, cidr, runc string, slots int, nf netFlags) error {
 	if org == "" || tokenFile == "" || registry == "" {
 		return errors.New("-org, -token-file and -registry-prefix are required")
 	}
@@ -128,6 +129,13 @@ func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecu
 	if err != nil {
 		return err
 	}
+	c.MaxAge = maxAge
+	c.Collect()
+	go func() {
+		for range time.Tick(time.Hour) {
+			c.Collect()
+		}
+	}()
 	pool, err := stepnet.NewPool(filepath.Join(root, "netns"), cidr)
 	if err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/benjaminwood/bree-builder/internal/layer"
 	"golang.org/x/sys/unix"
@@ -141,5 +142,32 @@ func TestAdopt(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "out")); string(got) != "built" {
 		t.Errorf("content %q", got)
+	}
+}
+
+func TestCollectEvictsOldUnleasedLayers(t *testing.T) {
+	c, err := Open(t.TempDir(), layer.XattrWhiteouts, 0)
+	must(t, err)
+	var calls int32
+	b1, cap1 := blob(t, "f", "old")
+	b2, cap2 := blob(t, "f", "leased")
+	_, release1, err := c.Get(context.Background(), "acme", cap1.DiffID, opener(b1, &calls))
+	must(t, err)
+	_, release2, err := c.Get(context.Background(), "acme", cap2.DiffID, opener(b2, &calls))
+	must(t, err)
+	defer release2()
+	release1()
+	c.mu.Lock()
+	for _, e := range c.entries {
+		e.used = e.used.Add(-30 * 24 * time.Hour)
+	}
+	c.mu.Unlock()
+	c.MaxAge = 14 * 24 * time.Hour
+	c.Collect()
+	if c.Has("acme", cap1.DiffID) {
+		t.Error("an old unleased layer was kept")
+	}
+	if !c.Has("acme", cap2.DiffID) {
+		t.Error("a leased layer was evicted")
 	}
 }

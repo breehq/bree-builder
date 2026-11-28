@@ -15,6 +15,7 @@ import (
 
 	"github.com/benjaminwood/bree-builder/internal/build"
 	"github.com/benjaminwood/bree-builder/internal/executors"
+	"github.com/benjaminwood/bree-builder/internal/gc"
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/images"
 	"github.com/benjaminwood/bree-builder/internal/kube"
@@ -44,6 +45,8 @@ func main() {
 	execCPU := flag.String("executor-cpu", "", "CPU an executor pod requests")
 	execMem := flag.String("executor-memory", "", "memory an executor pod requests")
 	execTier := flag.String("executor-tier", "privileged", "how executor pods are isolated")
+	retention := flag.Duration("result-retention", 30*24*time.Hour, "how long a step result nothing uses is kept")
+	gcEvery := flag.Duration("gc-interval", 6*time.Hour, "how often the registry is collected")
 	registrySecret := flag.String("registry-secret", "", "Docker config Secret executors reach the registry with")
 	stepEgress := flag.String("step-egress", "*", "comma-separated hosts steps may reach on ports 80 and 443: * for any public host")
 	stepPublicPorts := flag.String("step-public-ports", "", "comma-separated other ports steps may reach on public addresses")
@@ -101,7 +104,18 @@ func main() {
 				egressHosts = append(egressHosts, h)
 			}
 		}
+		usage := &gc.Usage{Dir: filepath.Join(*state, "usage")}
+		collector := &gc.Collector{Store: steps, Usage: usage, Retention: *retention, ToolCacheTTL: 48 * time.Hour, Log: slog.Default()}
+		go collector.Run(context.Background(), *gcEvery)
+		go func() {
+			for range time.Tick(time.Minute) {
+				if err := usage.Flush(); err != nil {
+					slog.Warn("recording result usage", "error", err)
+				}
+			}
+		}()
 		cfg.Engine = &server.Engine{
+			Usage:  usage,
 			Egress: egressHosts,
 			Executors: &executors.Pool{Kube: kc, Log: slog.Default(), Cfg: executors.Config{
 				Namespace: *execNS, Image: *execImage, Tier: executors.Tier(*execTier), Args: execArgs,

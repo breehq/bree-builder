@@ -21,6 +21,7 @@ import (
 	"github.com/benjaminwood/bree-builder/internal/build"
 	"github.com/benjaminwood/bree-builder/internal/compile"
 	"github.com/benjaminwood/bree-builder/internal/digest"
+	"github.com/benjaminwood/bree-builder/internal/gc"
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/kube"
 	"github.com/benjaminwood/bree-builder/internal/results"
@@ -58,10 +59,19 @@ type Config struct {
 	Engine *Engine
 }
 
+func (e *Engine) results() build.Results {
+	if e.Usage == nil {
+		return e.Results
+	}
+	return &gc.Tracking{Results: e.Results, Usage: e.Usage}
+}
+
 // Engine is what builds on executors need.
 type Engine struct {
 	// Egress is the hosts steps may reach.
-	Egress    []string
+	Egress []string
+	// Usage records which results builds use, for collection.
+	Usage     *gc.Usage
 	Executors build.Executors
 	Results   *results.Store
 	Images    *build.RegistryImages
@@ -504,7 +514,7 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 		}
 	}
 	b := &build.Build{
-		Org: org, Def: def, Entries: entries, Images: e.Images, Inputs: e.Inputs, Results: e.Results, Executors: e.Executors,
+		Org: org, Def: def, Entries: entries, Images: e.Images, Inputs: e.Inputs, Results: e.results(), Executors: e.Executors,
 		ToolCaches: e.Results, Trusted: req.Trusted, Egress: e.Egress,
 		NoCache: req.NoCache, Rerun: setOf(req.Rerun),
 		Events: func(be build.Event) {
