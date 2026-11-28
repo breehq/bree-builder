@@ -4,6 +4,9 @@
 package source
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -202,4 +205,80 @@ func copyFile(src, dest string, mode fs.FileMode) error {
 		return err
 	}
 	return out.Close()
+}
+
+// Entries is a stored tree's manifest.
+func (s *Store) Entries(org, digest string) ([]Entry, error) {
+	if !hashRe.MatchString(digest) {
+		return nil, fmt.Errorf("invalid tree %q", digest)
+	}
+	p, err := s.dir(org, "trees", digest+".json")
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("tree %s: %w", digest, ErrUnknown)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var entries []Entry
+	return entries, json.Unmarshal(data, &entries)
+}
+
+// ReadBlob returns a stored blob's content.
+func (s *Store) ReadBlob(org, hash string) ([]byte, error) {
+	p, err := s.blobPath(org, hash)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(p)
+}
+
+// PutArchive stores the files and symlinks of a gzipped tar as a tree and
+// returns its digest. Directories are implied by paths; anything else is refused.
+func (s *Store) PutArchive(org string, r io.Reader) (string, error) {
+	zr, err := gzip.NewReader(r)
+	if err != nil {
+		return "", fmt.Errorf("the archive isn't gzipped: %w", err)
+	}
+	tr := tar.NewReader(zr)
+	var entries []Entry
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("reading the archive: %w", err)
+		}
+		name := strings.TrimPrefix(path.Clean(h.Name), "./")
+		var mode fs.FileMode
+		var data []byte
+		switch h.Typeflag {
+		case tar.TypeDir:
+			continue
+		case tar.TypeReg:
+			mode = 0o644
+			if h.Mode&0o111 != 0 {
+				mode = 0o755
+			}
+			if data, err = io.ReadAll(tr); err != nil {
+				return "", err
+			}
+		case tar.TypeSymlink:
+			mode = fs.ModeSymlink | 0o777
+			data = []byte(h.Linkname)
+		default:
+			return "", fmt.Errorf("%s: only files, directories and symlinks are supported", h.Name)
+		}
+		sum := sha256.Sum256(data)
+		hash := hex.EncodeToString(sum[:])
+		if err := s.PutBlob(org, hash, bytes.NewReader(data)); err != nil {
+			return "", err
+		}
+		entries = append(entries, Entry{Path: name, Mode: mode, Hash: hash, Size: int64(len(data))})
+	}
+	return s.PutTree(org, entries)
 }

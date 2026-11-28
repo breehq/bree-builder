@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/benjaminwood/bree-builder/internal/compile"
+	"github.com/benjaminwood/bree-builder/internal/digest"
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/kube"
 	"github.com/benjaminwood/bree-builder/internal/source"
@@ -65,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	mux.Handle("POST /v0/validate", s.auth(s.validate))
 	mux.Handle("POST /v0/orgs/{org}/sources/git", s.auth(s.fetchGit))
+	mux.Handle("POST /v0/orgs/{org}/sources/archive", s.auth(s.putArchive))
 	mux.Handle("POST /v0/orgs/{org}/builds", s.auth(s.build))
 	return mux
 }
@@ -378,9 +380,52 @@ func (s *Server) fetchGit(w http.ResponseWriter, r *http.Request) {
 		log.Warn("git fetch failed", "error", err)
 		fail(w, 422, "fetch_failed", err.Error())
 	default:
+		digests, err := s.digests(org, res.Tree)
+		if err != nil {
+			log.Warn("digesting environments failed", "error", err)
+			fail(w, 500, "internal", err.Error())
+			return
+		}
 		log.Info("git fetched", "commit", res.Commit, "tree", res.Tree)
-		reply(w, 200, res)
+		reply(w, 200, map[string]any{"tree": res.Tree, "commit": res.Commit, "ref": res.Ref,
+			"environments": res.Environments, "digests": digests})
 	}
+}
+
+// MaxArchive is the largest source archive accepted, compressed.
+const MaxArchive = 1 << 30
+
+// putArchive stores a gzipped tar of a workspace's files as a tree (ADR 0022).
+func (s *Server) putArchive(w http.ResponseWriter, r *http.Request) {
+	org := r.PathValue("org")
+	tree, err := s.cfg.Store.PutArchive(org, http.MaxBytesReader(w, r.Body, MaxArchive))
+	if err != nil {
+		fail(w, 422, "invalid", err.Error())
+		return
+	}
+	digests, err := s.digests(org, tree)
+	if err != nil {
+		fail(w, 500, "internal", err.Error())
+		return
+	}
+	names := make([]string, 0, len(digests))
+	for n := range digests {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	slog.Info("archive stored", "org", org, "tree", tree)
+	reply(w, 200, map[string]any{"tree": tree, "environments": names, "digests": digests})
+}
+
+// digests names each environment a stored tree defines by what it's built from.
+func (s *Server) digests(org, tree string) (map[string]string, error) {
+	entries, err := s.cfg.Store.Entries(org, tree)
+	if err != nil {
+		return nil, err
+	}
+	return digest.Environments(entries, s.cfg.AgentLayer, func(hash string) ([]byte, error) {
+		return s.cfg.Store.ReadBlob(org, hash)
+	})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {

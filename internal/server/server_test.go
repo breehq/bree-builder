@@ -1,6 +1,9 @@
 package server
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -134,5 +137,40 @@ func TestValidateReportsProblemsPerEnvironment(t *testing.T) {
 	}
 	if len(envs[1].(map[string]any)["problems"].([]any)) != 0 {
 		t.Fatalf("web: %v", envs[1])
+	}
+}
+
+func archive(t *testing.T, files map[string]string) string {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	tw.WriteHeader(&tar.Header{Name: "./.bree/", Typeflag: tar.TypeDir, Mode: 0o755})
+	for _, name := range sortedNames(files) {
+		tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(files[name]))})
+		tw.Write([]byte(files[name]))
+	}
+	tw.Close()
+	zw.Close()
+	return buf.String()
+}
+
+func TestAnArchiveIsStoredWithItsEnvironmentsDigests(t *testing.T) {
+	srv := setup(t)
+	def := "version: 0\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x, inputs: [deps]}}\n"
+	files := map[string]string{".bree/environments/web.yml": def, "deps": "1", "app.rb": "a"}
+	code, first := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/sources/archive", archive(t, files))
+	if code != 200 || first["environments"].([]any)[0] != "web" {
+		t.Fatalf("%d %v", code, first)
+	}
+	files["app.rb"] = "b"
+	_, code2 := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/sources/archive", archive(t, files))
+	files["deps"] = "2"
+	_, deps := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/sources/archive", archive(t, files))
+	web := func(m map[string]any) any { return m["digests"].(map[string]any)["web"] }
+	if code2["tree"] == first["tree"] || web(code2) != web(first) {
+		t.Fatalf("a code change: %v %v", first, code2)
+	}
+	if web(deps) == web(first) {
+		t.Fatal("an input change kept the digest")
 	}
 }
