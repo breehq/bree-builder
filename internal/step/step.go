@@ -182,20 +182,41 @@ func (x *run) cleanup() {
 	_ = os.RemoveAll(x.dir)
 }
 
+// fetchers is how many layers a step fetches at once.
+const fetchers = 4
+
 // lowers fetches layers into the cache and returns their directories,
 // topmost first, as overlay wants them.
 func (x *run) lowers(ctx context.Context, layers []Layer) ([]string, error) {
 	dirs := make([]string, len(layers))
+	var mu sync.Mutex
+	var first error
+	sem := make(chan struct{}, fetchers)
+	var wg sync.WaitGroup
 	for i, l := range layers {
-		l := l
-		dir, release, err := x.r.Cache.Get(ctx, x.req.Org, l.DiffID, func(ctx context.Context) (io.ReadCloser, error) {
-			return x.r.Blobs.Open(ctx, x.req.Org, l.Digest)
-		})
-		if err != nil {
-			return nil, err
-		}
-		x.releases = append(x.releases, release)
-		dirs[len(layers)-1-i] = dir
+		wg.Add(1)
+		go func(i int, l Layer) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			dir, release, err := x.r.Cache.Get(ctx, x.req.Org, l.DiffID, func(ctx context.Context) (io.ReadCloser, error) {
+				return x.r.Blobs.Open(ctx, x.req.Org, l.Digest)
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if first == nil {
+					first = err
+				}
+				return
+			}
+			x.releases = append(x.releases, release)
+			dirs[len(layers)-1-i] = dir
+		}(i, l)
+	}
+	wg.Wait()
+	if first != nil {
+		return nil, first
 	}
 	return dirs, nil
 }

@@ -170,6 +170,9 @@ type buildRequest struct {
 	// NoCache reruns every step; Rerun the steps named.
 	NoCache bool     `json:"no_cache"`
 	Rerun   []string `json:"rerun"`
+	// ExecutorIdleSeconds keeps the organization's executors that long after
+	// their last step; zero is the install's default.
+	ExecutorIdleSeconds int `json:"executor_idle_seconds"`
 }
 
 // build runs one environment build and streams its events as NDJSON. The last
@@ -572,6 +575,11 @@ func fail(w http.ResponseWriter, code int, kind, message string) {
 // image from their layers, and emits "built" (ADR 0023).
 func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, def *spec.Definition, ev sink) error {
 	e := s.cfg.Engine
+	if idler, ok := e.Executors.(interface {
+		SetIdle(org string, d time.Duration)
+	}); ok {
+		idler.SetIdle(org, time.Duration(req.ExecutorIdleSeconds)*time.Second)
+	}
 	entries, err := s.cfg.Store.Entries(org, req.Tree)
 	if err != nil {
 		return err

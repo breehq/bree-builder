@@ -61,6 +61,25 @@ type Pool struct {
 	mu    sync.Mutex
 	pods  map[string]*pod
 	start sync.Once
+	// nodes is where each organization's executor last ran: its cache is there.
+	nodes map[string]string
+	// idle overrides IdleTTL per organization.
+	idle map[string]time.Duration
+}
+
+// SetIdle keeps an organization's executors d after their last step, or
+// the install's default when d is zero.
+func (p *Pool) SetIdle(org string, d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.idle == nil {
+		p.idle = map[string]time.Duration{}
+	}
+	if d <= 0 {
+		delete(p.idle, org)
+		return
+	}
+	p.idle[org] = d
 }
 
 // Policy is the NetworkPolicy that lets only the builder reach executors.
@@ -216,7 +235,7 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 			"imagePullSecrets":              pullSecrets,
 			"terminationGracePeriodSeconds": 30,
 			// One per organization per node: executors on a node share its cache directory.
-			"affinity": map[string]any{"podAntiAffinity": map[string]any{
+			"affinity": map[string]any{"nodeAffinity": p.cacheAffinity(e.org), "podAntiAffinity": map[string]any{
 				"requiredDuringSchedulingIgnoredDuringExecution": []any{map[string]any{
 					"labelSelector": map[string]any{"matchLabels": map[string]string{"app": "bree-executor", "bree.dev/org": e.org}},
 					"topologyKey":   "kubernetes.io/hostname",
@@ -234,6 +253,7 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 			"volumes": volumes,
 		},
 	}
+	created := time.Now()
 	if err := p.Kube.Do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", spec, nil); err != nil {
 		return fmt.Errorf("creating executor pod: %w", err)
 	}
@@ -241,6 +261,9 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 	deadline := time.Now().Add(3 * time.Minute)
 	for {
 		var got struct {
+			Spec struct {
+				NodeName string `json:"nodeName"`
+			} `json:"spec"`
 			Status struct {
 				Phase      string `json:"phase"`
 				PodIP      string `json:"podIP"`
@@ -257,7 +280,12 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 				p.mu.Lock()
 				e.addr = "http://" + got.Status.PodIP + ":8080"
 				e.ready = true
+				if p.nodes == nil {
+					p.nodes = map[string]string{}
+				}
+				p.nodes[e.org] = got.Spec.NodeName
 				p.mu.Unlock()
+				p.Log.Info("executor ready", "org", e.org, "pod", e.name, "node", got.Spec.NodeName, "seconds", time.Since(created).Seconds())
 				return nil
 			}
 		}
@@ -288,6 +316,23 @@ func (p *Pool) delete(ctx context.Context, name string) error {
 	return errors.Join(err1, err2)
 }
 
+// cacheAffinity prefers the node an organization's last executor ran on,
+// where its extracted layers are.
+func (p *Pool) cacheAffinity(org string) map[string]any {
+	p.mu.Lock()
+	node := p.nodes[org]
+	p.mu.Unlock()
+	if node == "" {
+		return map[string]any{}
+	}
+	return map[string]any{"preferredDuringSchedulingIgnoredDuringExecution": []any{map[string]any{
+		"weight": 100,
+		"preference": map[string]any{"matchExpressions": []any{map[string]any{
+			"key": "kubernetes.io/hostname", "operator": "In", "values": []string{node},
+		}}},
+	}}}
+}
+
 // Start adopts the executors a previous builder left running, then starts
 // reaping idle ones. Acquire calls it; calling it at startup adopts sooner.
 func (p *Pool) Start(ctx context.Context) {
@@ -309,6 +354,9 @@ func (p *Pool) adopt(ctx context.Context) (int, error) {
 				Name   string            `json:"name"`
 				Labels map[string]string `json:"labels"`
 			} `json:"metadata"`
+			Spec struct {
+				NodeName string `json:"nodeName"`
+			} `json:"spec"`
 			Status struct {
 				PodIP      string                          `json:"podIP"`
 				Conditions []struct{ Type, Status string } `json:"conditions"`
@@ -345,6 +393,10 @@ func (p *Pool) adopt(ctx context.Context) (int, error) {
 		}
 		p.pods[item.Metadata.Name] = &pod{name: item.Metadata.Name, org: org, token: token,
 			addr: "http://" + item.Status.PodIP + ":8080", ready: true, lastUsed: time.Now()}
+		if p.nodes == nil {
+			p.nodes = map[string]string{}
+		}
+		p.nodes[org] = item.Spec.NodeName
 		p.mu.Unlock()
 		n++
 	}
@@ -376,7 +428,13 @@ func (p *Pool) reap() {
 			name := item.Metadata.Name
 			p.mu.Lock()
 			e, known := p.pods[name]
-			idle := known && e.ready && e.inUse == 0 && time.Since(e.lastUsed) > ttl
+			orgTTL := ttl
+			if known {
+				if d, ok := p.idle[e.org]; ok {
+					orgTTL = d
+				}
+			}
+			idle := known && e.ready && e.inUse == 0 && time.Since(e.lastUsed) > orgTTL
 			if idle {
 				delete(p.pods, name)
 			}
