@@ -71,9 +71,49 @@ type Executor interface {
 	Run(ctx context.Context, req step.Request, log func(string)) (step.Result, error)
 }
 
-// Executors lease executors for an organization.
+// Executors lease executors for an organization. release takes how the
+// lease ended: an *ExecutorLost retires the executor.
 type Executors interface {
-	Acquire(ctx context.Context, org string) (Executor, func(), error)
+	Acquire(ctx context.Context, org string) (Executor, func(error), error)
+}
+
+// ExecutorLost is a step that didn't finish because its executor went away:
+// the connection dropped, or it answered with a server error. The step is
+// retried on another executor.
+type ExecutorLost struct{ Err error }
+
+func (e *ExecutorLost) Error() string { return "the executor was lost: " + e.Err.Error() }
+func (e *ExecutorLost) Unwrap() error { return e.Err }
+
+// A step is tried this many times when its executor is lost.
+const attempts = 3
+
+// Flights make builds that need the same key run it once: the others wait,
+// then read its result.
+type Flights struct {
+	mu sync.Mutex
+	m  map[string]chan struct{}
+}
+
+// lead returns a release when the caller is to run key, or a channel to wait
+// on when another build is running it.
+func (f *Flights) lead(key string) (func(), <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.m == nil {
+		f.m = map[string]chan struct{}{}
+	}
+	if ch, ok := f.m[key]; ok {
+		return nil, ch
+	}
+	ch := make(chan struct{})
+	f.m[key] = ch
+	return func() {
+		f.mu.Lock()
+		delete(f.m, key)
+		f.mu.Unlock()
+		close(ch)
+	}, nil
 }
 
 // Event reports a step's progress.
@@ -106,6 +146,8 @@ type Build struct {
 	ToolCacheTTL time.Duration
 	// Egress is the hosts steps may reach.
 	Egress []string
+	// Flights is shared by the builder's builds.
+	Flights *Flights
 	// NoCache reruns every step instead of using recorded results; Rerun
 	// reruns the steps named.
 	NoCache bool
@@ -324,7 +366,8 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 	d := &Done{Key: key, Inputs: inputs, Ancestors: ancestors}
 
 	maxAge := s.Cache.MaxAge()
-	if !b.NoCache && !b.Rerun[name] && maxAge >= 0 {
+	useRecorded := !b.NoCache && !b.Rerun[name] && maxAge >= 0
+	lookup := func() (*results.Result, error) {
 		r, err := b.Results.Get(ctx, b.Org, key)
 		if err != nil {
 			return nil, fmt.Errorf("step %s: looking up %s: %w", name, key, err)
@@ -333,10 +376,44 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 			b.emit(Event{Step: name, Kind: "log", Log: fmt.Sprintf("[bree] the recorded result is older than its ttl (%s); running again", s.Cache.TTL)})
 			r = nil
 		}
+		return r, nil
+	}
+	cached := func(r *results.Result) *Done {
+		d.Base, d.Layer, d.Data, d.Cached = r.Base, r.Layer, r.Data, true
+		b.emit(Event{Step: name, Kind: "cached", Key: key})
+		return d
+	}
+	if useRecorded {
+		r, err := lookup()
+		if err != nil {
+			return nil, err
+		}
 		if r != nil {
-			d.Base, d.Layer, d.Data, d.Cached = r.Base, r.Layer, r.Data, true
-			b.emit(Event{Step: name, Kind: "cached", Key: key})
-			return d, nil
+			return cached(r), nil
+		}
+	}
+	if b.Flights != nil {
+		for {
+			release, wait := b.Flights.lead(b.Org + "/" + key)
+			if release != nil {
+				defer release()
+				break
+			}
+			b.emit(Event{Step: name, Kind: "log", Log: "[bree] another build is running this step; waiting for its result"})
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if useRecorded {
+				r, err := lookup()
+				if err != nil {
+					return nil, err
+				}
+				if r != nil {
+					return cached(r), nil
+				}
+			}
 		}
 	}
 
@@ -344,27 +421,36 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 	if err != nil {
 		return nil, fmt.Errorf("step %s: tool cache %s: %w", name, s.ToolCache, err)
 	}
-	var cached []step.Layer
+	var cachedLayers []step.Layer
 	if cache != nil {
-		cached = cache.Layers
-		if len(cached) >= 1+maxToolCacheIncrements {
-			cached = cached[:1]
+		cachedLayers = cache.Layers
+		if len(cachedLayers) >= 1+maxToolCacheIncrements {
+			cachedLayers = cachedLayers[:1]
 		}
-		req.Layers = append(req.Layers, cached...)
-		b.emit(Event{Step: name, Kind: "log", Log: fmt.Sprintf("[bree] starting from tool cache %s (%d layers)", s.ToolCache, len(cached))})
+		req.Layers = append(req.Layers, cachedLayers...)
+		b.emit(Event{Step: name, Kind: "log", Log: fmt.Sprintf("[bree] starting from tool cache %s (%d layers)", s.ToolCache, len(cachedLayers))})
 	}
 
-	exec, release, err := b.Executors.Acquire(ctx, b.Org)
-	if err != nil {
-		return nil, fmt.Errorf("step %s: no executor: %w", name, err)
-	}
-	defer release()
-	req.ID = "s" + key[:12] + "-" + suffix()
-	b.emit(Event{Step: name, Kind: "started", Key: key})
-	res, err := exec.Run(ctx, req, func(line string) { b.emit(Event{Step: name, Kind: "log", Log: line}) })
-	if err != nil {
-		b.emit(Event{Step: name, Kind: "failed", Key: key, Error: err.Error()})
-		return nil, fmt.Errorf("step %s: %w", name, err)
+	var res step.Result
+	for attempt := 1; ; attempt++ {
+		exec, release, err := b.Executors.Acquire(ctx, b.Org)
+		if err != nil {
+			return nil, fmt.Errorf("step %s: no executor: %w", name, err)
+		}
+		req.ID = "s" + key[:12] + "-" + suffix()
+		b.emit(Event{Step: name, Kind: "started", Key: key})
+		res, err = exec.Run(ctx, req, func(line string) { b.emit(Event{Step: name, Kind: "log", Log: line}) })
+		release(err)
+		var lost *ExecutorLost
+		if errors.As(err, &lost) && attempt < attempts && ctx.Err() == nil {
+			b.emit(Event{Step: name, Kind: "log", Log: fmt.Sprintf("[bree] %v; trying again on another executor (attempt %d of %d)", err, attempt+1, attempts)})
+			continue
+		}
+		if err != nil {
+			b.emit(Event{Step: name, Kind: "failed", Key: key, Error: err.Error()})
+			return nil, fmt.Errorf("step %s: %w", name, err)
+		}
+		break
 	}
 	if len(res.Egress) > 0 {
 		b.emit(Event{Step: name, Kind: "audit", Action: "build.step_egress", Data: map[string]any{"step": name, "key": key, "connections": res.Egress}})
@@ -373,13 +459,13 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		b.emit(Event{Step: name, Kind: "failed", Key: key, Exit: res.Exit})
 		return nil, &StepFailed{Step: name, Exit: res.Exit}
 	}
-	d.Base, d.Layer, d.Data = cached, res.Layer, res.Data
-	if err := b.Results.Put(ctx, b.Org, results.Result{Key: key, Base: cached, Layer: res.Layer, Data: res.Data, Duration: res.Duration, At: time.Now().UTC()}); err != nil {
+	d.Base, d.Layer, d.Data = cachedLayers, res.Layer, res.Data
+	if err := b.Results.Put(ctx, b.Org, results.Result{Key: key, Base: cachedLayers, Layer: res.Layer, Data: res.Data, Duration: res.Duration, At: time.Now().UTC()}); err != nil {
 		return nil, fmt.Errorf("step %s: recording its result: %w", name, err)
 	}
 	if s.ToolCache != "" && b.Trusted && b.ToolCaches != nil && res.Layer != nil {
-		next := results.ToolCache{Name: s.ToolCache, Layers: append(append([]step.Layer{}, cached...), *res.Layer), Created: time.Now().UTC()}
-		if cache != nil && len(cached) > 0 {
+		next := results.ToolCache{Name: s.ToolCache, Layers: append(append([]step.Layer{}, cachedLayers...), *res.Layer), Created: time.Now().UTC()}
+		if cache != nil && len(cachedLayers) > 0 {
 			next.Created = cache.Created
 		}
 		if err := b.ToolCaches.PutToolCache(ctx, b.Org, next); err != nil {

@@ -80,8 +80,8 @@ type fakeExec struct {
 	reqs    map[string]step.Request
 }
 
-func (e *fakeExec) Acquire(context.Context, string) (Executor, func(), error) {
-	return e, func() {}, nil
+func (e *fakeExec) Acquire(context.Context, string) (Executor, func(error), error) {
+	return e, func(error) {}, nil
 }
 
 func (e *fakeExec) Run(_ context.Context, req step.Request, log func(string)) (step.Result, error) {
@@ -376,5 +376,89 @@ steps:
 	}
 	if got := sortedCopy(exec.ran); len(got) != 2 {
 		t.Fatalf("past the ttl, the fresh step should run too: %v", got)
+	}
+}
+
+// flaky loses its executor a number of times before running steps.
+type flaky struct {
+	*fakeExec
+	lose    int
+	stepErr error
+	tries   int
+	slow    chan struct{}
+}
+
+func (f *flaky) Acquire(context.Context, string) (Executor, func(error), error) {
+	return f, func(error) {}, nil
+}
+
+func (f *flaky) Run(ctx context.Context, req step.Request, log func(string)) (step.Result, error) {
+	f.mu.Lock()
+	f.tries++
+	lose := f.tries <= f.lose
+	f.mu.Unlock()
+	if f.slow != nil {
+		<-f.slow
+	}
+	if lose {
+		return step.Result{}, &ExecutorLost{Err: errors.New("connection reset")}
+	}
+	if f.stepErr != nil {
+		return step.Result{}, f.stepErr
+	}
+	return f.fakeExec.Run(ctx, req, log)
+}
+
+func oneStep(t *testing.T) *spec.Definition {
+	return def(t, "version: 1\nbase: debian@sha256:"+strings.Repeat("0", 64)+"\nsteps:\n  only: {run: make}\n")
+}
+
+func TestLostExecutorsAreRetried(t *testing.T) {
+	d := oneStep(t)
+	f := &flaky{fakeExec: &fakeExec{outputs: map[string]string{}, exits: map[string]int{}, reqs: map[string]step.Request{}}, lose: 2}
+	b := &Build{Org: "acme", Def: d, Images: fakeImages{}, Inputs: fakeInputs{}, Results: &memResults{m: map[string]results.Result{}}, Executors: f}
+	if _, err := b.Run(context.Background()); err != nil {
+		t.Fatalf("two lost executors then success: %v", err)
+	}
+	if f.tries != 3 {
+		t.Errorf("tries %d", f.tries)
+	}
+
+	f = &flaky{fakeExec: f.fakeExec, lose: 5}
+	b.Executors, b.Results = f, &memResults{m: map[string]results.Result{}}
+	var lost *ExecutorLost
+	if _, err := b.Run(context.Background()); !errors.As(err, &lost) || f.tries != attempts {
+		t.Fatalf("always lost: err %v after %d tries", err, f.tries)
+	}
+
+	f = &flaky{fakeExec: f.fakeExec, stepErr: errors.New("db wasn't ready after 2m0s")}
+	b.Executors, b.Results = f, &memResults{m: map[string]results.Result{}}
+	if _, err := b.Run(context.Background()); err == nil || f.tries != 1 {
+		t.Fatalf("a step error was retried: err %v after %d tries", err, f.tries)
+	}
+}
+
+func TestConcurrentBuildsRunAKeyOnce(t *testing.T) {
+	d := oneStep(t)
+	f := &flaky{fakeExec: &fakeExec{outputs: map[string]string{}, exits: map[string]int{}, reqs: map[string]step.Request{}}, slow: make(chan struct{})}
+	res := &memResults{m: map[string]results.Result{}}
+	var flights Flights
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			b := &Build{Org: "acme", Def: d, Images: fakeImages{}, Inputs: fakeInputs{}, Results: res, Executors: f, Flights: &flights}
+			_, err := b.Run(context.Background())
+			errs <- err
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(f.slow)
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.tries != 1 {
+		t.Errorf("the step ran %d times", f.tries)
 	}
 }

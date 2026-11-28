@@ -84,8 +84,9 @@ type Engine struct {
 }
 
 type Server struct {
-	cfg  Config
-	jobs jobs.Jobs
+	cfg     Config
+	jobs    jobs.Jobs
+	flights build.Flights
 }
 
 func New(cfg Config) *Server { return &Server{cfg: cfg} }
@@ -583,7 +584,7 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 	b := &build.Build{
 		Org: org, Def: def, Entries: entries, Images: e.Images, Inputs: e.Inputs, Results: e.results(), Executors: e.Executors,
 		ToolCaches: e.Results, Trusted: req.Trusted, Egress: e.Egress,
-		NoCache: req.NoCache, Rerun: setOf(req.Rerun),
+		NoCache: req.NoCache, Rerun: setOf(req.Rerun), Flights: &s.flights,
 		Events: func(be build.Event) {
 			switch be.Kind {
 			case "started":

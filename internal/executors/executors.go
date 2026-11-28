@@ -88,7 +88,7 @@ type pod struct {
 
 // Acquire returns an executor of org with a free slot, creating one if none
 // is free and the organization has room for another.
-func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(), error) {
+func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(error), error) {
 	p.start.Do(func() { go p.reap() })
 	if p.Cfg.Tier != Privileged {
 		return nil, nil, fmt.Errorf("isolation tier %q isn't built yet", p.Cfg.Tier)
@@ -141,14 +141,22 @@ func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(),
 	}
 }
 
-func (p *Pool) releaser(e *pod) func() {
+func (p *Pool) releaser(e *pod) func(error) {
 	var once sync.Once
-	return func() {
+	return func(err error) {
 		once.Do(func() {
+			var lost *build.ExecutorLost
 			p.mu.Lock()
 			e.inUse--
 			e.lastUsed = time.Now()
+			if errors.As(err, &lost) {
+				delete(p.pods, e.name)
+			}
 			p.mu.Unlock()
+			if lost != nil {
+				p.Log.Warn("executor lost; deleting it", "org", e.org, "pod", e.name, "error", err)
+				go func() { _ = p.delete(context.Background(), e.name) }()
+			}
 		})
 	}
 }
@@ -339,13 +347,20 @@ func (c *client) Run(ctx context.Context, req step.Request, log func(string)) (s
 	hr.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(hr)
 	if err != nil {
-		return step.Result{}, fmt.Errorf("executor: %w", err)
+		if ctx.Err() != nil {
+			return step.Result{}, ctx.Err()
+		}
+		return step.Result{}, &build.ExecutorLost{Err: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		var b bytes.Buffer
 		_, _ = b.ReadFrom(resp.Body)
-		return step.Result{}, fmt.Errorf("executor: %s: %s", resp.Status, strings.TrimSpace(b.String()))
+		err := fmt.Errorf("executor: %s: %s", resp.Status, strings.TrimSpace(b.String()))
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			return step.Result{}, &build.ExecutorLost{Err: err}
+		}
+		return step.Result{}, err
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 4<<20)
@@ -363,10 +378,13 @@ func (c *client) Run(ctx context.Context, req step.Request, log func(string)) (s
 			log(e.Log)
 		}
 	}
-	if err := sc.Err(); err != nil {
-		return step.Result{}, fmt.Errorf("executor: %w", err)
+	if ctx.Err() != nil {
+		return step.Result{}, ctx.Err()
 	}
-	return step.Result{}, errors.New("executor: the stream ended without a result")
+	if err := sc.Err(); err != nil {
+		return step.Result{}, &build.ExecutorLost{Err: err}
+	}
+	return step.Result{}, &build.ExecutorLost{Err: errors.New("its stream ended without a result")}
 }
 
 func randHex(n int) string {
