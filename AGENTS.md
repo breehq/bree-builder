@@ -30,7 +30,7 @@ This repo is one project of Bree. The rules that apply to every Bree repo are in
 
 ## Status
 
-Executors (ADR 0023): steps with services and service data, keys with unkeyed inputs, tool caches, executor pods leased per organization and deleted when idle, images assembled from registry layers. Version 0 definitions build on them too (the dev smoke). Step containers run with the default seccomp profile, and only the builder may reach an executor's API. Steps reach public hosts only, on ports 80 and 443 through the executor's egress proxy (`internal/egress`) under the build's policy; the firewall in `internal/stepnet` drops everything private. Not yet: the `vm` isolation tier, credentials for steps through the proxy, garbage collection in the registry. Removing BuildKit is pending.
+Executors (ADR 0023): steps with services and service data, keys with unkeyed inputs, tool caches, executor pods leased per organization and deleted when idle, images assembled from registry layers. Version 0 definitions build on them too (the dev smoke). Step containers run with the default seccomp profile. An executor's API takes only the token the builder gave its pod, and its egress proxy only connections from its steps; the NetworkPolicy `bree-executor-ingress` is a second layer, and the builder runs no executor without it. The install's network plugin must enforce NetworkPolicy (`bin/dev` checks). Steps reach public hosts only, on ports 80 and 443 through the executor's egress proxy (`internal/egress`) under the build's policy; the firewall in `internal/stepnet` drops everything private. Not yet: the `vm` isolation tier, credentials for steps through the proxy, garbage collection in the registry. Removing BuildKit is pending.
 
 Before executors:
 

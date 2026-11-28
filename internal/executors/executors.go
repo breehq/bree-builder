@@ -63,6 +63,22 @@ type Pool struct {
 	start sync.Once
 }
 
+// Policy is the NetworkPolicy that lets only the builder reach executors.
+const Policy = "bree-executor-ingress"
+
+// checkPolicy refuses to run executors without their NetworkPolicy, checked
+// each time one is acquired so a policy removed later is noticed.
+func (p *Pool) checkPolicy(ctx context.Context) error {
+	err := p.Kube.Do(ctx, http.MethodGet, "/apis/networking.k8s.io/v1/namespaces/"+p.Cfg.Namespace+"/networkpolicies/"+Policy, nil, nil)
+	if kube.IsNotFound(err) {
+		return fmt.Errorf("the NetworkPolicy %s/%s is missing: executors aren't run without it", p.Cfg.Namespace, Policy)
+	}
+	if err != nil {
+		return fmt.Errorf("checking the executors' NetworkPolicy: %w", err)
+	}
+	return nil
+}
+
 type pod struct {
 	name, org, token, addr string
 	inUse                  int
@@ -76,6 +92,9 @@ func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(),
 	p.start.Do(func() { go p.reap() })
 	if p.Cfg.Tier != Privileged {
 		return nil, nil, fmt.Errorf("isolation tier %q isn't built yet", p.Cfg.Tier)
+	}
+	if err := p.checkPolicy(ctx); err != nil {
+		return nil, nil, err
 	}
 	for {
 		p.mu.Lock()
