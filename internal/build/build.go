@@ -78,14 +78,17 @@ type Executors interface {
 
 // Event reports a step's progress.
 type Event struct {
-	Step    string        `json:"step"`
-	Kind    string        `json:"event"`
-	Key     string        `json:"key,omitempty"`
-	Log     string        `json:"log,omitempty"`
-	Exit    int           `json:"exit,omitempty"`
-	Error   string        `json:"error,omitempty"`
-	Seconds float64       `json:"seconds,omitempty"`
-	Elapsed time.Duration `json:"-"`
+	Step string `json:"step"`
+	Kind string `json:"event"`
+	// Audit events: what the action was and its data.
+	Action  string         `json:"action,omitempty"`
+	Data    map[string]any `json:"data,omitempty"`
+	Key     string         `json:"key,omitempty"`
+	Log     string         `json:"log,omitempty"`
+	Exit    int            `json:"exit,omitempty"`
+	Error   string         `json:"error,omitempty"`
+	Seconds float64        `json:"seconds,omitempty"`
+	Elapsed time.Duration  `json:"-"`
 }
 
 // Build is one evaluation of a definition against a source tree.
@@ -356,6 +359,9 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		b.emit(Event{Step: name, Kind: "failed", Key: key, Error: err.Error()})
 		return nil, fmt.Errorf("step %s: %w", name, err)
 	}
+	if len(res.Egress) > 0 {
+		b.emit(Event{Step: name, Kind: "audit", Action: "build.step_egress", Data: map[string]any{"step": name, "key": key, "connections": res.Egress}})
+	}
 	if res.Exit != 0 {
 		b.emit(Event{Step: name, Kind: "failed", Key: key, Exit: res.Exit})
 		return nil, &StepFailed{Step: name, Exit: res.Exit}
@@ -372,6 +378,7 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		if err := b.ToolCaches.PutToolCache(ctx, b.Org, next); err != nil {
 			return nil, fmt.Errorf("step %s: writing tool cache %s: %w", name, s.ToolCache, err)
 		}
+		b.emit(Event{Step: name, Kind: "audit", Action: "build.tool_cache_written", Data: map[string]any{"step": name, "tool_cache": s.ToolCache, "layers": len(next.Layers)}})
 	}
 	b.emit(Event{Step: name, Kind: "done", Key: key, Seconds: time.Since(started).Seconds()})
 	return d, nil

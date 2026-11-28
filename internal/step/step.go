@@ -114,6 +114,8 @@ type Result struct {
 	// Data are the image services' data layers, by service, when changed.
 	Data     map[string]*Layer `json:"data,omitempty"`
 	Duration time.Duration     `json:"duration"`
+	// Egress summarizes the connections the step made, for the audit log.
+	Egress []egress.Summary `json:"egress,omitempty"`
 }
 
 // Paths never kept in a step's layer: run-time state and mount points.
@@ -138,6 +140,7 @@ type Runner struct {
 type run struct {
 	r        *Runner
 	netns    string
+	session  *egress.Session
 	req      Request
 	dir      string
 	log      io.Writer
@@ -159,6 +162,9 @@ func (r *Runner) Run(ctx context.Context, req Request, log io.Writer) (res Resul
 	defer x.cleanup()
 	res, err = x.run(ctx)
 	res.Duration = time.Since(started)
+	if x.session != nil {
+		res.Egress = x.session.Summaries()
+	}
 	return res, err
 }
 
@@ -268,7 +274,8 @@ func (x *run) run(ctx context.Context) (Result, error) {
 	defer n.Close()
 	x.netns = n.Path
 	if x.r.Proxy != nil && !req.Offline {
-		x.r.Proxy.Register(n.Addr, &egress.Session{Org: req.Org, Step: req.ID, Policy: req.Egress, Log: func(line string) { fmt.Fprintln(x.log, line) }})
+		x.session = &egress.Session{Org: req.Org, Step: req.ID, Policy: req.Egress, Log: func(line string) { fmt.Fprintln(x.log, line) }}
+		x.r.Proxy.Register(n.Addr, x.session)
 		defer x.r.Proxy.Unregister(n.Addr)
 	}
 

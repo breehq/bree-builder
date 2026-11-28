@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,53 @@ type Session struct {
 	Policy    Policy
 	// Log receives a line for each refused connection.
 	Log func(string)
+
+	mu      sync.Mutex
+	records map[Record]int
+}
+
+// Record is one kind of connection a step made, for its audit summary.
+type Record struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Decision string `json:"decision"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// Summary is a record with how many connections it covers.
+type Summary struct {
+	Record
+	Count int `json:"count"`
+}
+
+func (s *Session) record(r Record) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.records == nil {
+		s.records = map[Record]int{}
+	}
+	s.records[r]++
+}
+
+// Summaries are the step's connections, grouped.
+func (s *Session) Summaries() []Summary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Summary, 0, len(s.records))
+	for r, n := range s.records {
+		out = append(out, Summary{Record: r, Count: n})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Host != b.Host {
+			return a.Host < b.Host
+		}
+		if a.Port != b.Port {
+			return a.Port < b.Port
+		}
+		return a.Decision < b.Decision
+	})
+	return out
 }
 
 // Proxy serves steps' redirected connections.
@@ -124,6 +172,7 @@ func (p *Proxy) handle(c *net.TCPConn) {
 	_ = c.SetReadDeadline(time.Time{})
 	port := dst.Port
 	refuse := func(reason string) {
+		s.record(Record{Host: orIP(host, dst.IP), Port: port, Decision: "denied", Reason: reason})
 		p.Log.Info("egress", "org", s.Org, "step", s.Step, "host", host, "port", port, "decision", "denied", "reason", reason)
 		if s.Log != nil {
 			s.Log(fmt.Sprintf("[bree] egress denied: %s:%d (%s)", orIP(host, dst.IP), port, reason))
@@ -157,6 +206,7 @@ func (p *Proxy) handle(c *net.TCPConn) {
 		return
 	}
 	defer upstream.Close()
+	s.record(Record{Host: host, Port: port, Decision: "allowed"})
 	p.Log.Info("egress", "org", s.Org, "step", s.Step, "host", host, "port", port, "address", ip.String(), "decision", "allowed")
 	if _, err := upstream.Write(head); err != nil {
 		return

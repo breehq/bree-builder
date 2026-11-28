@@ -510,6 +510,8 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "failed", "error": msg})
 			case "log":
 				ev.emit(map[string]any{"event": "log", "step": be.Step, "line": be.Log})
+			case "audit":
+				ev.emit(map[string]any{"event": "audit", "step": be.Step, "action": be.Action, "data": be.Data})
 			}
 		},
 	}
