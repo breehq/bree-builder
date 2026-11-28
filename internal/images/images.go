@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/benjaminwood/bree-builder/internal/registryauth"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -39,7 +40,7 @@ func (c *Copier) Copy(ctx context.Context, org, src string) (pull string, cached
 	if platform == nil {
 		platform = &v1.Platform{OS: "linux", Architecture: runtime.GOARCH}
 	}
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithPlatform(*platform))
+	img, err := remote.Image(ref, append(registryauth.Options(ctx), remote.WithPlatform(*platform))...)
 	if err != nil {
 		return "", false, fmt.Errorf("pulling %s: %w", src, err)
 	}
@@ -60,14 +61,14 @@ func (c *Copier) Copy(ctx context.Context, org, src string) (pull string, cached
 		return "", false, err
 	}
 	pull = c.Pull + "/" + repo + "@" + digest.String()
-	if _, err := remote.Head(dst, remote.WithContext(ctx)); err == nil {
+	if _, err := remote.Head(dst, registryauth.Options(ctx)...); err == nil {
 		return pull, true, nil
 	}
 	tag, err := name.NewTag(c.Push+"/"+repo+":"+strings.Replace(digest.String(), ":", "-", 1), opts...)
 	if err != nil {
 		return "", false, err
 	}
-	if err := remote.Write(tag, img, remote.WithContext(ctx)); err != nil {
+	if err := remote.Write(tag, img, registryauth.Options(ctx)...); err != nil {
 		return "", false, fmt.Errorf("copying %s into the registry: %w", src, err)
 	}
 	return pull, false, nil

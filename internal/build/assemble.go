@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/benjaminwood/bree-builder/internal/registryauth"
 	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/step"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -99,7 +100,7 @@ func (a *Assembler) rawConfig(ctx context.Context, pull string) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	img, err := remote.Image(ref, remote.WithContext(ctx))
+	img, err := remote.Image(ref, registryauth.Options(ctx)...)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +164,7 @@ func (a *Assembler) push(ctx context.Context, org, repo, tag string, layers []st
 	if err != nil {
 		return "", err
 	}
-	if err := remote.Write(t, img, remote.WithContext(ctx)); err != nil {
+	if err := remote.Write(t, img, registryauth.Options(ctx)...); err != nil {
 		return "", fmt.Errorf("pushing %s: %w", repo, err)
 	}
 	d, err := img.Digest()
@@ -185,7 +186,7 @@ func (r *registryLayer) DiffID() (v1.Hash, error)            { return v1.NewHash
 func (r *registryLayer) Size() (int64, error)                { return r.l.Size, nil }
 func (r *registryLayer) MediaType() (types.MediaType, error) { return types.OCILayer, nil }
 func (r *registryLayer) Compressed() (io.ReadCloser, error) {
-	l, err := remote.Layer(r.ref)
+	l, err := remote.Layer(r.ref, registryauth.Options(context.Background())...)
 	if err != nil {
 		return nil, err
 	}

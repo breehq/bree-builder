@@ -44,6 +44,7 @@ func main() {
 	execCPU := flag.String("executor-cpu", "", "CPU an executor pod requests")
 	execMem := flag.String("executor-memory", "", "memory an executor pod requests")
 	execTier := flag.String("executor-tier", "privileged", "how executor pods are isolated")
+	registrySecret := flag.String("registry-secret", "", "Docker config Secret executors reach the registry with")
 	stepEgress := flag.String("step-egress", "*", "comma-separated hosts steps may reach on ports 80 and 443: * for any public host")
 	stepPublicPorts := flag.String("step-public-ports", "", "comma-separated other ports steps may reach on public addresses")
 	stepAllow := flag.String("step-allow", "", "comma-separated CIDR:port exceptions to the private ranges steps can't reach")
@@ -105,6 +106,7 @@ func main() {
 			Executors: &executors.Pool{Kube: kc, Log: slog.Default(), Cfg: executors.Config{
 				Namespace: *execNS, Image: *execImage, Tier: executors.Tier(*execTier), Args: execArgs,
 				StateDir: *execState, MaxPerOrg: *execMax, IdleTTL: *execIdle, CPU: *execCPU, Memory: *execMem,
+				RegistrySecret: *registrySecret,
 			}},
 			Results:   steps,
 			Images:    &build.RegistryImages{Copier: copier, Steps: steps},

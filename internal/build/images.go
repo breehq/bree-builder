@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/benjaminwood/bree-builder/internal/images"
+	"github.com/benjaminwood/bree-builder/internal/registryauth"
 	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/step"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -45,7 +46,7 @@ func (r *RegistryImages) Resolve(ctx context.Context, org, ref string) (Image, e
 	if err != nil {
 		return Image{}, err
 	}
-	img, err := remote.Image(pushed, remote.WithContext(ctx))
+	img, err := remote.Image(pushed, registryauth.Options(ctx)...)
 	if err != nil {
 		return Image{}, fmt.Errorf("reading %s: %w", ref, err)
 	}
@@ -79,7 +80,7 @@ func (r *RegistryImages) Resolve(ctx context.Context, org, ref string) (Image, e
 			return Image{}, err
 		}
 		// Within one registry this mounts the blob instead of copying it.
-		if err := remote.WriteLayer(stepsRepo, l, remote.WithContext(ctx)); err != nil {
+		if err := remote.WriteLayer(stepsRepo, l, registryauth.Options(ctx)...); err != nil {
 			return Image{}, fmt.Errorf("mounting %s's layer %s: %w", ref, d, err)
 		}
 		out.Layers = append(out.Layers, step.Layer{DiffID: diff.String(), Digest: d.String(), Size: size})

@@ -47,6 +47,9 @@ type Config struct {
 	IdleTTL time.Duration
 	CPU     string
 	Memory  string
+	// RegistrySecret is a Docker config Secret executors pull their image
+	// and reach the registry with.
+	RegistrySecret string
 }
 
 // Pool creates and reuses executor pods.
@@ -159,6 +162,23 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 		}
 		resources["requests"] = req
 	}
+	volumes := []any{
+		map[string]any{"name": "token", "secret": map[string]any{"secretName": e.name}},
+		map[string]any{"name": "state", "hostPath": map[string]any{"path": strings.TrimRight(p.Cfg.StateDir, "/") + "/" + e.org, "type": "DirectoryOrCreate"}},
+	}
+	mounts := []any{
+		map[string]any{"name": "token", "mountPath": "/etc/bree-executor", "readOnly": true},
+		map[string]any{"name": "state", "mountPath": "/var/lib/bree-executor"},
+	}
+	var env, pullSecrets []any
+	if p.Cfg.RegistrySecret != "" {
+		volumes = append(volumes, map[string]any{"name": "registry", "secret": map[string]any{
+			"secretName": p.Cfg.RegistrySecret, "items": []any{map[string]any{"key": ".dockerconfigjson", "path": "config.json"}},
+		}})
+		mounts = append(mounts, map[string]any{"name": "registry", "mountPath": "/etc/bree-registry", "readOnly": true})
+		env = append(env, map[string]any{"name": "DOCKER_CONFIG", "value": "/etc/bree-registry"})
+		pullSecrets = append(pullSecrets, map[string]any{"name": p.Cfg.RegistrySecret})
+	}
 	spec := map[string]any{
 		"apiVersion": "v1", "kind": "Pod",
 		"metadata": map[string]any{"name": e.name, "labels": labels},
@@ -166,6 +186,7 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 			"automountServiceAccountToken":  false,
 			"enableServiceLinks":            false,
 			"restartPolicy":                 "Never",
+			"imagePullSecrets":              pullSecrets,
 			"terminationGracePeriodSeconds": 30,
 			// One per organization per node: executors on a node share its cache directory.
 			"affinity": map[string]any{"podAntiAffinity": map[string]any{
@@ -180,15 +201,10 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 				"securityContext": map[string]any{"privileged": true},
 				"readinessProbe":  map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": 8080}, "periodSeconds": 1},
 				"resources":       resources,
-				"volumeMounts": []any{
-					map[string]any{"name": "token", "mountPath": "/etc/bree-executor", "readOnly": true},
-					map[string]any{"name": "state", "mountPath": "/var/lib/bree-executor"},
-				},
+				"env":             env,
+				"volumeMounts":    mounts,
 			}},
-			"volumes": []any{
-				map[string]any{"name": "token", "secret": map[string]any{"secretName": e.name}},
-				map[string]any{"name": "state", "hostPath": map[string]any{"path": strings.TrimRight(p.Cfg.StateDir, "/") + "/" + e.org, "type": "DirectoryOrCreate"}},
-			},
+			"volumes": volumes,
 		},
 	}
 	if err := p.Kube.Do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", spec, nil); err != nil {

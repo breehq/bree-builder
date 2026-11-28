@@ -39,6 +39,7 @@ spec:
     metadata: {labels: {app: bree-builder}}
     spec:
       serviceAccountName: bree-builder
+      imagePullSecrets: [{name: bree-registry}]
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532}
       containers:
       - name: bree-builder
@@ -52,6 +53,8 @@ spec:
         - --insecure-registries=${INSECURE}
         - --engine=${ENGINE}
         - --executor-image=${EXECUTOR_IMAGE}
+        - --registry-secret=bree-registry
+        env: [{name: DOCKER_CONFIG, value: /etc/bree-registry}]
         ports: [{name: http, containerPort: 8080}]
         readinessProbe:
           httpGet: {path: /readyz, port: http}
@@ -59,7 +62,12 @@ spec:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
           capabilities: {drop: ["ALL"]}
-        volumeMounts: [{name: state, mountPath: /var/lib/bree-builder}]
+        volumeMounts:
+        - {name: state, mountPath: /var/lib/bree-builder}
+        - {name: registry, mountPath: /etc/bree-registry, readOnly: true}
+      volumes:
+      - name: registry
+        secret: {secretName: bree-registry, items: [{key: .dockerconfigjson, path: config.json}]}
   volumeClaimTemplates:
   - metadata: {name: state}
     spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 20Gi}}}
