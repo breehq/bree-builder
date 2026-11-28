@@ -4,6 +4,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +26,7 @@ import (
 	"github.com/benjaminwood/bree-builder/internal/digest"
 	"github.com/benjaminwood/bree-builder/internal/gc"
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
+	"github.com/benjaminwood/bree-builder/internal/jobs"
 	"github.com/benjaminwood/bree-builder/internal/kube"
 	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/source"
@@ -79,7 +83,10 @@ type Engine struct {
 	Assembler *build.Assembler
 }
 
-type Server struct{ cfg Config }
+type Server struct {
+	cfg  Config
+	jobs jobs.Jobs
+}
 
 func New(cfg Config) *Server { return &Server{cfg: cfg} }
 
@@ -95,6 +102,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /v0/orgs/{org}/sources/git", s.auth(s.fetchGit))
 	mux.Handle("POST /v0/orgs/{org}/sources/archive", s.auth(s.putArchive))
 	mux.Handle("POST /v0/orgs/{org}/builds", s.auth(s.build))
+	mux.Handle("DELETE /v0/orgs/{org}/builds/{id}", s.auth(s.cancelBuild))
 	mux.Handle("GET /v0/orgs/{org}/tool-caches", s.auth(s.toolCaches))
 	mux.Handle("DELETE /v0/orgs/{org}/tool-caches/{name}", s.auth(s.evictToolCache))
 	return mux
@@ -181,8 +189,8 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "internal", err.Error())
 		return
 	}
-	defer os.RemoveAll(dir)
 	if err := s.cfg.Store.Materialize(org, req.Tree, dir); err != nil {
+		os.RemoveAll(dir)
 		code := 500
 		if errors.Is(err, source.ErrUnknown) {
 			code = 404
@@ -194,56 +202,93 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 	file := filepath.Join(dir, ".bree", "environments", req.Environment+".yml")
 	text, err := os.ReadFile(file)
 	if err != nil {
+		os.RemoveAll(dir)
 		fail(w, 422, "invalid", fmt.Sprintf("the source has no .bree/environments/%s.yml", req.Environment))
 		return
 	}
 	def, problems := spec.Parse(text)
 	if problems != nil {
+		os.RemoveAll(dir)
 		reply(w, 422, map[string]any{"error": "invalid", "message": "the definition has problems", "problems": problems})
 		return
 	}
 
+	id := req.Build
+	if id == "" {
+		id = randomID()
+	}
+	job, started := s.jobs.Start(org, id, func(ctx context.Context, j *jobs.Job) {
+		defer os.RemoveAll(dir)
+		s.runBuild(ctx, org, req, def, dir, jobSink{j})
+	})
+	if !started {
+		os.RemoveAll(dir)
+	}
+	after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(200)
-	ev := newEmitter(w)
+	out := newEmitter(w)
+	_, _ = job.Follow(r.Context(), after, func(e map[string]any) error {
+		out.write(e)
+		return nil
+	})
+}
+
+// runBuild builds def, reporting to ev. It runs as a job: the request that
+// started it may be gone.
+func (s *Server) runBuild(ctx context.Context, org string, req buildRequest, def *spec.Definition, dir string, ev sink) {
 	log := slog.With("org", org, "environment", req.Environment, "build", req.Build, "tree", req.Tree)
 	log.Info("build started")
-
+	failed := func(err error) {
+		msg := err.Error()
+		if errors.Is(err, context.Canceled) {
+			msg = "the build was cancelled"
+		}
+		log.Warn("build failed", "error", msg)
+		ev.emit(map[string]any{"event": "failed", "message": msg})
+	}
 	for _, name := range req.Rerun {
 		if _, ok := def.Steps[name]; !ok {
-			// Headers are sent, so the refusal is the stream's last event.
 			ev.emit(map[string]any{"event": "failed", "message": fmt.Sprintf("there's no step %q to rerun", name)})
 			return
 		}
 	}
 	if s.cfg.Engine != nil {
-		if err := s.runEngine(r.Context(), org, req, def, ev); err != nil {
-			log.Warn("build failed", "error", err)
-			ev.emit(map[string]any{"event": "failed", "message": err.Error()})
+		if err := s.runEngine(ctx, org, req, def, ev); err != nil {
+			failed(err)
 			return
 		}
 		log.Info("build finished")
 		return
 	}
-	serviceImages, err := s.copyImages(r.Context(), org, def, ev)
+	serviceImages, err := s.copyImages(ctx, org, def, ev)
 	if err != nil {
-		log.Warn("build failed", "error", err)
-		ev.emit(map[string]any{"event": "failed", "message": err.Error()})
+		failed(err)
 		return
 	}
-	image, digest, err := s.run(r.Context(), org, req, def, dir, ev)
+	image, digest, err := s.run(ctx, org, req, def, dir, ev)
 	if err != nil {
-		log.Warn("build failed", "error", err)
-		ev.emit(map[string]any{"event": "failed", "message": err.Error()})
+		failed(err)
 		return
 	}
 	log.Info("build finished", "image", image)
 	ev.emit(map[string]any{"event": "built", "image": image, "digest": digest, "runtime": def.Runtime(serviceImages)})
 }
 
+// cancelBuild stops a running build.
+func (s *Server) cancelBuild(w http.ResponseWriter, r *http.Request) {
+	if !s.jobs.Cancel(r.PathValue("org"), r.PathValue("id")) {
+		fail(w, 404, "not_found", "no running build "+r.PathValue("id"))
+		return
+	}
+	slog.Info("build cancelled", "org", r.PathValue("org"), "build", r.PathValue("id"))
+	w.WriteHeader(http.StatusAccepted)
+}
+
 // copyImages copies each image service's image into the organization's
 // registry, as a step named after the service.
-func (s *Server) copyImages(ctx context.Context, org string, def *spec.Definition, ev *emitter) (map[string]string, error) {
+func (s *Server) copyImages(ctx context.Context, org string, def *spec.Definition, ev sink) (map[string]string, error) {
 	out := map[string]string{}
 	for _, name := range sortedNames(def.Services) {
 		svc := def.Services[name]
@@ -277,7 +322,7 @@ func sortedNames[V any](m map[string]V) []string {
 	return names
 }
 
-func (s *Server) run(ctx context.Context, org string, req buildRequest, def *spec.Definition, dir string, ev *emitter) (string, string, error) {
+func (s *Server) run(ctx context.Context, org string, req buildRequest, def *spec.Definition, dir string, ev sink) (string, string, error) {
 	c, err := client.New(ctx, s.cfg.BuildKit)
 	if err != nil {
 		return "", "", fmt.Errorf("connecting to BuildKit: %w", err)
@@ -349,7 +394,7 @@ func shortBuild(id string) string {
 }
 
 // track turns BuildKit's progress into step events, with each step's output.
-func track(status <-chan *client.SolveStatus, def *spec.Definition, ev *emitter) {
+func track(status <-chan *client.SolveStatus, def *spec.Definition, ev sink) {
 	steps := map[string]string{}
 	for name := range def.Steps {
 		steps[compile.StepVertex(name)] = name
@@ -390,6 +435,23 @@ func track(status <-chan *client.SolveStatus, def *spec.Definition, ev *emitter)
 	}
 }
 
+// sink receives a build's events.
+type sink interface{ emit(map[string]any) }
+
+// jobSink records events in a build's job, stamped with their time.
+type jobSink struct{ j *jobs.Job }
+
+func (s jobSink) emit(v map[string]any) {
+	v["at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	s.j.Emit(v)
+}
+
+func randomID() string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 // emitter writes NDJSON events. Steps run concurrently, so writes are serialized.
 type emitter struct {
 	mu sync.Mutex
@@ -404,6 +466,11 @@ func newEmitter(w http.ResponseWriter) *emitter {
 
 func (e *emitter) emit(v map[string]any) {
 	v["at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	e.write(v)
+}
+
+// write writes an event as it is.
+func (e *emitter) write(v map[string]any) {
 	b, _ := json.Marshal(v)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -502,7 +569,7 @@ func fail(w http.ResponseWriter, code int, kind, message string) {
 
 // runEngine builds on executors: every step by key, then the environment's
 // image from their layers, and emits "built" (ADR 0023).
-func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, def *spec.Definition, ev *emitter) error {
+func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, def *spec.Definition, ev sink) error {
 	e := s.cfg.Engine
 	entries, err := s.cfg.Store.Entries(org, req.Tree)
 	if err != nil {
