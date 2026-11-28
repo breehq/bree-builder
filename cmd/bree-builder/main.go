@@ -114,14 +114,16 @@ func main() {
 				}
 			}
 		}()
+		pool := &executors.Pool{Kube: kc, Log: slog.Default(), Cfg: executors.Config{
+			Namespace: *execNS, Image: *execImage, Tier: executors.Tier(*execTier), Args: execArgs,
+			StateDir: *execState, MaxPerOrg: *execMax, IdleTTL: *execIdle, CPU: *execCPU, Memory: *execMem,
+			RegistrySecret: *registrySecret,
+		}}
+		go pool.Start(context.Background())
 		cfg.Engine = &server.Engine{
-			Usage:  usage,
-			Egress: egressHosts,
-			Executors: &executors.Pool{Kube: kc, Log: slog.Default(), Cfg: executors.Config{
-				Namespace: *execNS, Image: *execImage, Tier: executors.Tier(*execTier), Args: execArgs,
-				StateDir: *execState, MaxPerOrg: *execMax, IdleTTL: *execIdle, CPU: *execCPU, Memory: *execMem,
-				RegistrySecret: *registrySecret,
-			}},
+			Usage:     usage,
+			Egress:    egressHosts,
+			Executors: pool,
 			Results:   steps,
 			Images:    &build.RegistryImages{Copier: copier, Steps: steps},
 			Inputs:    &build.SourceInputs{Sources: store, Blobs: steps, Dir: filepath.Join(work, "inputs")},

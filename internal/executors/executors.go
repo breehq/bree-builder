@@ -89,7 +89,7 @@ type pod struct {
 // Acquire returns an executor of org with a free slot, creating one if none
 // is free and the organization has room for another.
 func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(error), error) {
-	p.start.Do(func() { go p.reap() })
+	p.Start(ctx)
 	if p.Cfg.Tier != Privileged {
 		return nil, nil, fmt.Errorf("isolation tier %q isn't built yet", p.Cfg.Tier)
 	}
@@ -288,8 +288,71 @@ func (p *Pool) delete(ctx context.Context, name string) error {
 	return errors.Join(err1, err2)
 }
 
+// Start adopts the executors a previous builder left running, then starts
+// reaping idle ones. Acquire calls it; calling it at startup adopts sooner.
+func (p *Pool) Start(ctx context.Context) {
+	p.start.Do(func() {
+		if n, err := p.adopt(ctx); err != nil {
+			p.Log.Warn("adopting executors", "error", err)
+		} else if n > 0 {
+			p.Log.Info("adopted executors", "count", n)
+		}
+		go p.reap()
+	})
+}
+
+// adopt takes over running executors, reading each one's token from its Secret.
+func (p *Pool) adopt(ctx context.Context) (int, error) {
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name   string            `json:"name"`
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
+			Status struct {
+				PodIP      string                          `json:"podIP"`
+				Conditions []struct{ Type, Status string } `json:"conditions"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := p.Kube.Do(ctx, http.MethodGet, "/api/v1/namespaces/"+p.Cfg.Namespace+"/pods?labelSelector=app%3Dbree-executor", nil, &list); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, item := range list.Items {
+		ready := false
+		for _, c := range item.Status.Conditions {
+			ready = ready || (c.Type == "Ready" && c.Status == "True")
+		}
+		org := item.Metadata.Labels["bree.dev/org"]
+		if !ready || org == "" || item.Status.PodIP == "" {
+			continue
+		}
+		var secret struct {
+			Data map[string][]byte `json:"data"`
+		}
+		if err := p.Kube.Do(ctx, http.MethodGet, "/api/v1/namespaces/"+p.Cfg.Namespace+"/secrets/"+item.Metadata.Name, nil, &secret); err != nil {
+			p.Log.Warn("executor without a readable token; leaving it to the reaper", "pod", item.Metadata.Name, "error", err)
+			continue
+		}
+		token := string(secret.Data["token"])
+		if token == "" {
+			continue
+		}
+		p.mu.Lock()
+		if p.pods == nil {
+			p.pods = map[string]*pod{}
+		}
+		p.pods[item.Metadata.Name] = &pod{name: item.Metadata.Name, org: org, token: token,
+			addr: "http://" + item.Status.PodIP + ":8080", ready: true, lastUsed: time.Now()}
+		p.mu.Unlock()
+		n++
+	}
+	return n, nil
+}
+
 // reap deletes executors that have been idle longer than the TTL, and those
-// this builder doesn't know, such as ones a restart orphaned.
+// this builder doesn't know, such as ones it couldn't adopt.
 func (p *Pool) reap() {
 	ttl := p.Cfg.IdleTTL
 	if ttl <= 0 {
