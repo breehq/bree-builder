@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/benjaminwood/bree-builder/internal/cache"
+	"github.com/benjaminwood/bree-builder/internal/egress"
 	"github.com/benjaminwood/bree-builder/internal/layer"
 	"github.com/benjaminwood/bree-builder/internal/overlay"
 	"github.com/benjaminwood/bree-builder/internal/sandbox"
@@ -100,6 +101,9 @@ type Request struct {
 	Grace         time.Duration `json:"grace,omitempty"`
 	// Offline steps get loopback only.
 	Offline bool `json:"offline,omitempty"`
+	// Egress is the hosts the step may reach on ports 80 and 443. Empty
+	// allows none.
+	Egress []string `json:"egress,omitempty"`
 }
 
 // Result is how a step ended and what it left.
@@ -127,6 +131,8 @@ type Runner struct {
 	Whiteouts layer.Whiteouts
 	// Resolv is mounted as each container's /etc/resolv.conf.
 	Resolv string
+	// Proxy applies steps' egress policies.
+	Proxy *egress.Proxy
 }
 
 type run struct {
@@ -261,6 +267,10 @@ func (x *run) run(ctx context.Context) (Result, error) {
 	}
 	defer n.Close()
 	x.netns = n.Path
+	if x.r.Proxy != nil && !req.Offline {
+		x.r.Proxy.Register(n.Addr, &egress.Session{Org: req.Org, Step: req.ID, Policy: req.Egress, Log: func(line string) { fmt.Fprintln(x.log, line) }})
+		defer x.r.Proxy.Unregister(n.Addr)
+	}
 
 	mounts := []specs.Mount{}
 	if x.r.Resolv != "" {

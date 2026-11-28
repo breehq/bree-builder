@@ -44,6 +44,9 @@ func main() {
 	execCPU := flag.String("executor-cpu", "", "CPU an executor pod requests")
 	execMem := flag.String("executor-memory", "", "memory an executor pod requests")
 	execTier := flag.String("executor-tier", "privileged", "how executor pods are isolated")
+	stepEgress := flag.String("step-egress", "*", "comma-separated hosts steps may reach on ports 80 and 443: * for any public host")
+	stepPublicPorts := flag.String("step-public-ports", "", "comma-separated other ports steps may reach on public addresses")
+	stepAllow := flag.String("step-allow", "", "comma-separated CIDR:port exceptions to the private ranges steps can't reach")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("component", "bree-builder"))
@@ -87,11 +90,18 @@ func main() {
 			os.Exit(1)
 		}
 		steps := &results.Store{Prefix: *push + "/orgs", Insecure: *insecure}
-		execArgs := []string{"--registry-prefix=" + *push + "/orgs"}
+		execArgs := []string{"--registry-prefix=" + *push + "/orgs", "--step-public-ports=" + *stepPublicPorts, "--step-allow=" + *stepAllow}
 		if *insecure {
 			execArgs = append(execArgs, "--insecure-registry")
 		}
+		var egressHosts []string
+		for _, h := range strings.Split(*stepEgress, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				egressHosts = append(egressHosts, h)
+			}
+		}
 		cfg.Engine = &server.Engine{
+			Egress: egressHosts,
 			Executors: &executors.Pool{Kube: kc, Log: slog.Default(), Cfg: executors.Config{
 				Namespace: *execNS, Image: *execImage, Tier: executors.Tier(*execTier), Args: execArgs,
 				StateDir: *execState, MaxPerOrg: *execMax, IdleTTL: *execIdle, CPU: *execCPU, Memory: *execMem,

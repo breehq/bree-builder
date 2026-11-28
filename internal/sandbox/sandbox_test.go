@@ -5,14 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/benjaminwood/bree-builder/internal/egress"
 	"github.com/benjaminwood/bree-builder/internal/overlay"
 	"github.com/benjaminwood/bree-builder/internal/stepnet"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -172,29 +176,83 @@ func TestImageServiceSharesTheStepNetwork(t *testing.T) {
 
 func TestStepNetworkIsolation(t *testing.T) {
 	e := setup(t)
+	dns, err := stepnet.ResolvConf("/etc/resolv.conf")
+	must(t, err)
+	e.pool.DNS, e.pool.ProxyPort = dns, 15001
+	var logs bytes.Buffer
+	var logMu sync.Mutex
+	proxy := &egress.Proxy{Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Blocked: stepnet.IsBlocked}
+	l, err := net.Listen("tcp", ":15001")
+	must(t, err)
+	defer l.Close()
+	go proxy.Serve(l)
+
 	c, _, n := e.step(t, "iso")
+	proxy.Register(n.Addr, &egress.Session{Org: "acme", Step: "iso", Policy: egress.Policy{"deb.debian.org"}, Log: func(s string) {
+		logMu.Lock()
+		logs.WriteString(s + "\n")
+		logMu.Unlock()
+	}})
 	podIP := firstAddr(t)
 
 	if out, code := sh(t, c, "ip -4 -o addr show eth0"); code != 0 || !strings.Contains(out, n.Addr.String()) {
 		t.Errorf("eth0: %s", out)
 	}
-	if out, code := sh(t, c, "timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/53' && echo open"); code != 0 {
-		t.Errorf("no route out: %s", out)
-	}
-	if out, code := sh(t, c, "getent hosts kubernetes.default.svc.cluster.local || getent hosts deb.debian.org"); code != 0 {
+	if out, code := sh(t, c, "getent hosts deb.debian.org"); code != 0 {
 		t.Errorf("no DNS: %s", out)
 	}
-	blocked := map[string]string{
-		"cloud metadata": "169.254.169.254:80",
-		"the executor":   net.JoinHostPort(podIP, "10250"),
-		"the gateway":    net.JoinHostPort(n.Gateway.String(), "22"),
+	if out, code := sh(t, c, "curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://deb.debian.org/debian/"); code != 0 || out != "200" {
+		t.Errorf("an allowed host over HTTPS: %q (exit %d)", out, code)
 	}
-	l, err := net.Listen("tcp", net.JoinHostPort(podIP, "0"))
+	if out, code := sh(t, c, "curl -sS -o /dev/null -w '%{http_code}' --max-time 20 http://deb.debian.org/debian/"); code != 0 || out != "200" {
+		t.Errorf("an allowed host over HTTP: %q (exit %d)", out, code)
+	}
+	if out, code := sh(t, c, "curl -sS --max-time 10 https://example.com/"); code == 0 {
+		t.Errorf("a host outside the policy over HTTPS was reached: %s", out)
+	}
+	if out, _ := sh(t, c, "curl -s -w ' %{http_code}' --max-time 10 http://example.com/"); !strings.Contains(out, "403") || !strings.Contains(out, "egress policy") {
+		t.Errorf("a host outside the policy over HTTP: %q", out)
+	}
+	// Aimed at example.com's address while naming an allowed host: it reaches the allowed host.
+	if ips, err := net.LookupIP("example.com"); err == nil && len(ips) > 0 {
+		var v4 string
+		for _, ip := range ips {
+			if ip.To4() != nil {
+				v4 = ip.String()
+				break
+			}
+		}
+		if v4 != "" {
+			out, code := sh(t, c, "curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --resolve deb.debian.org:443:"+v4+" https://deb.debian.org/debian/")
+			if code != 0 || out != "200" {
+				t.Errorf("a forged destination wasn't sent to the named host: %q (exit %d)", out, code)
+			}
+		}
+	}
+	logMu.Lock()
+	if !strings.Contains(logs.String(), "egress denied: example.com:443") || !strings.Contains(logs.String(), "egress denied: example.com:80") {
+		t.Errorf("refusals weren't reported to the step: %q", logs.String())
+	}
+	logMu.Unlock()
+
+	blocked := map[string]string{
+		"the Kubernetes API":       net.JoinHostPort(os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")),
+		"cloud metadata":           "169.254.169.254:80",
+		"the executor":             net.JoinHostPort(podIP, "10250"),
+		"the gateway":              net.JoinHostPort(n.Gateway.String(), "22"),
+		"a public address on 53":   "1.1.1.1:53",
+		"a public address on 22":   "1.1.1.1:22",
+		"a private address on 443": "10.244.0.1:443",
+	}
+	l2, err := net.Listen("tcp", net.JoinHostPort(podIP, "0"))
 	must(t, err)
-	defer l.Close()
-	blocked["a listener in the executor"] = l.Addr().String()
+	defer l2.Close()
+	blocked["a listener in the executor"] = l2.Addr().String()
 	for what, addr := range blocked {
 		host, port, _ := net.SplitHostPort(addr)
+		if host == "" {
+			continue
+		}
 		out, code := sh(t, c, fmt.Sprintf("timeout 3 bash -c 'exec 3<>/dev/tcp/%s/%s' && echo open", host, port))
 		if code == 0 || strings.Contains(out, "open") {
 			t.Errorf("step reached %s at %s", what, addr)

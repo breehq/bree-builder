@@ -25,8 +25,8 @@ type Captured struct {
 	// ContentID hashes every entry but its modification time, so a layer
 	// rebuilt with the same files has the same ContentID.
 	ContentID string
-	Size           int64
-	Entries        int
+	Size      int64
+	Entries   int
 	// Empty is true when nothing was captured.
 	Empty bool
 }
@@ -83,9 +83,9 @@ func Capture(upper string, opts CaptureOptions, w io.Writer) (Captured, error) {
 		DiffID:    digestOf(diff),
 		Digest:    digestOf(blob),
 		ContentID: digestOf(c.content),
-		Size:    counted.n,
-		Entries: c.entries,
-		Empty:   c.entries == 0,
+		Size:      counted.n,
+		Entries:   c.entries,
+		Empty:     c.entries == 0,
 	}, nil
 }
 

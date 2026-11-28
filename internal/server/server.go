@@ -60,6 +60,8 @@ type Config struct {
 
 // Engine is what builds on executors need.
 type Engine struct {
+	// Egress is the hosts steps may reach.
+	Egress    []string
 	Executors build.Executors
 	Results   *results.Store
 	Images    *build.RegistryImages
@@ -491,7 +493,7 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 	}
 	b := &build.Build{
 		Org: org, Def: def, Entries: entries, Images: e.Images, Inputs: e.Inputs, Results: e.Results, Executors: e.Executors,
-		ToolCaches: e.Results, Trusted: req.Trusted,
+		ToolCaches: e.Results, Trusted: req.Trusted, Egress: e.Egress,
 		Events: func(be build.Event) {
 			switch be.Kind {
 			case "started":

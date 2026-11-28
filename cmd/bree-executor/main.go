@@ -7,16 +7,20 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/benjaminwood/bree-builder/internal/cache"
+	"github.com/benjaminwood/bree-builder/internal/egress"
 	"github.com/benjaminwood/bree-builder/internal/executor"
 	"github.com/benjaminwood/bree-builder/internal/layer"
 	"github.com/benjaminwood/bree-builder/internal/overlay"
@@ -40,16 +44,61 @@ func main() {
 	cidr := flag.String("step-cidr", "10.88.0.0/16", "range step networks are cut from")
 	runc := flag.String("runc", "runc", "runc's path")
 	slots := flag.Int("slots", 1, "steps run at once")
+	egressPort := flag.Int("egress-port", 15001, "port of the egress proxy steps' web traffic is redirected to")
+	publicPorts := flag.String("step-public-ports", "", "comma-separated ports besides 80 and 443 steps may reach on public addresses")
+	allow := flag.String("step-allow", "", "comma-separated CIDR:port exceptions to the private ranges steps can't reach")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("org", *org)
-	if err := run(log, *listen, *root, *org, *tokenFile, *registry, *insecure, *budget, *cidr, *runc, *slots); err != nil {
+	net, err := netConfig(*egressPort, *publicPorts, *allow)
+	if err != nil {
+		log.Error("bad network flags", "error", err)
+		os.Exit(2)
+	}
+	if err := run(log, *listen, *root, *org, *tokenFile, *registry, *insecure, *budget, *cidr, *runc, *slots, net); err != nil {
 		log.Error("executor stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecure bool, budget int64, cidr, runc string, slots int) error {
+type netFlags struct {
+	egressPort  int
+	publicPorts []int
+	allow       []stepnet.Allowed
+}
+
+func netConfig(egressPort int, publicPorts, allow string) (netFlags, error) {
+	n := netFlags{egressPort: egressPort}
+	for _, p := range splitList(publicPorts) {
+		port, err := strconv.Atoi(p)
+		if err != nil || port <= 0 || port > 65535 {
+			return n, fmt.Errorf("bad port %q", p)
+		}
+		n.publicPorts = append(n.publicPorts, port)
+	}
+	for _, a := range splitList(allow) {
+		cidr, port, ok := strings.Cut(a, ":")
+		_, ipnet, err := net.ParseCIDR(cidr)
+		p, perr := strconv.Atoi(port)
+		if !ok || err != nil || perr != nil || p <= 0 || p > 65535 {
+			return n, fmt.Errorf("bad allowance %q: use CIDR:port", a)
+		}
+		n.allow = append(n.allow, stepnet.Allowed{CIDR: ipnet, Port: p})
+	}
+	return n, nil
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecure bool, budget int64, cidr, runc string, slots int, nf netFlags) error {
 	if org == "" || tokenFile == "" || registry == "" {
 		return errors.New("-org, -token-file and -registry-prefix are required")
 	}
@@ -83,11 +132,25 @@ func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecu
 	if err != nil {
 		return err
 	}
+	if pool.DNS, err = stepnet.ResolvConf("/etc/resolv.conf"); err != nil {
+		return err
+	}
+	pool.ProxyPort, pool.PublicPorts, pool.Allow = nf.egressPort, nf.publicPorts, nf.allow
+	proxy := &egress.Proxy{Log: log, Blocked: stepnet.IsBlocked}
+	pl, err := net.Listen("tcp", fmt.Sprintf(":%d", nf.egressPort))
+	if err != nil {
+		return fmt.Errorf("egress proxy: %w", err)
+	}
+	go func() {
+		if err := proxy.Serve(pl); err != nil {
+			log.Error("egress proxy stopped", "error", err)
+		}
+	}()
 	store := &results.Store{Prefix: registry, Insecure: insecure}
 	runner := &step.Runner{
 		Cache: c, Net: pool, Blobs: store, Work: filepath.Join(root, "work"), Init: self,
 		Runtime:   &sandbox.Runtime{Binary: runc, State: filepath.Join(root, "runc"), Bundles: filepath.Join(root, "bundles")},
-		UserXattr: userxattr, Whiteouts: whiteouts, Resolv: "/etc/resolv.conf",
+		UserXattr: userxattr, Whiteouts: whiteouts, Resolv: "/etc/resolv.conf", Proxy: proxy,
 	}
 	srv := &executor.Server{Org: org, Token: strings.TrimSpace(string(token)), Runner: runner, Cache: c, Slots: slots, Log: log}
 	log.Info("executor ready", "listen", listen, "whiteouts", whiteouts.String(), "userxattr", userxattr)

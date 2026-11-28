@@ -1,7 +1,9 @@
 // Package stepnet gives each step its own network namespace (ADR 0023): a
 // veth pair to the executor's namespace, a /30 of the pool's range, and NAT
-// out. Steps can't reach each other, the executor itself, or link-local
-// addresses such as cloud metadata services.
+// out. A step reaches DNS through the executor's resolvers and public
+// addresses only: never another step, the executor, the cluster, or any
+// private, loopback, link-local or reserved range. Its web traffic goes to
+// the executor's egress proxy, which applies the build's policy.
 package stepnet
 
 import (
@@ -26,11 +28,48 @@ type Pool struct {
 	Dir string
 	// Range is the IPv4 range step networks come from, at most a /16.
 	Range *net.IPNet
+	// DNS are the resolvers steps may query, on port 53.
+	DNS []net.IP
+	// ProxyPort, when set, receives steps' connections to ports 80 and 443.
+	ProxyPort int
+	// PublicPorts are other ports steps may reach on public addresses.
+	PublicPorts []int
+	// Allow are exceptions to the private ranges, such as a package mirror.
+	Allow []Allowed
 
 	mu   sync.Mutex
 	used map[int]bool
 	once sync.Once
 	err  error
+}
+
+// Allowed is an address range and port steps may reach though it's private.
+type Allowed struct {
+	CIDR *net.IPNet
+	Port int
+}
+
+// Blocked are the ranges no step reaches: private, shared, loopback,
+// link-local, documentation, benchmarking, multicast and reserved.
+var Blocked = []string{
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+	"172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
+	"198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+}
+
+// IsBlocked reports whether ip is in a range steps never reach.
+func IsBlocked(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return true
+	}
+	for _, c := range Blocked {
+		_, n, _ := net.ParseCIDR(c)
+		if n.Contains(v4) {
+			return true
+		}
+	}
+	return false
 }
 
 // Net is one step's network.
@@ -78,24 +117,11 @@ func (p *Pool) setup() error {
 			p.err = fmt.Errorf("enabling forwarding: %w", err)
 			return
 		}
-		r := p.Range.String()
-		rules := fmt.Sprintf(`table inet bree_steps {
-	chain postrouting {
-		type nat hook postrouting priority srcnat; policy accept;
-		ip saddr %[1]s ip daddr != %[1]s masquerade
-	}
-	chain forward {
-		type filter hook forward priority filter; policy accept;
-		ip saddr %[1]s ip daddr %[1]s drop
-		ip saddr %[1]s ip daddr 169.254.0.0/16 drop
-	}
-	chain input {
-		type filter hook input priority filter; policy accept;
-		ip saddr %[1]s ct state established,related accept
-		ip saddr %[1]s drop
-	}
-}
-`, r)
+		rules, err := p.ruleset()
+		if err != nil {
+			p.err = err
+			return
+		}
 		_ = exec.Command("nft", "delete", "table", "inet", "bree_steps").Run()
 		cmd := exec.Command("nft", "-f", "-")
 		cmd.Stdin = strings.NewReader(rules)
@@ -104,6 +130,74 @@ func (p *Pool) setup() error {
 		}
 	})
 	return p.err
+}
+
+// ruleset is the pool's nftables table.
+func (p *Pool) ruleset() (string, error) {
+	r := p.Range.String()
+	var b strings.Builder
+	fmt.Fprintf(&b, "table inet bree_steps {\n")
+	fmt.Fprintf(&b, "\tset blocked {\n\t\ttype ipv4_addr; flags interval;\n\t\telements = { %s }\n\t}\n", strings.Join(Blocked, ", "))
+	fmt.Fprintf(&b, "\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n")
+	if p.ProxyPort > 0 {
+		fmt.Fprintf(&b, "\t\tip saddr %s ip daddr != @blocked tcp dport { 80, 443 } redirect to :%d\n", r, p.ProxyPort)
+	}
+	fmt.Fprintf(&b, "\t}\n")
+	fmt.Fprintf(&b, "\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tip saddr %[1]s ip daddr != %[1]s masquerade\n\t}\n", r)
+	fmt.Fprintf(&b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")
+	fmt.Fprintf(&b, "\t\tip daddr %s ct state established,related accept\n", r)
+	fmt.Fprintf(&b, "\t\tip saddr %s ct state established,related accept\n", r)
+	for _, d := range p.DNS {
+		if d.To4() == nil {
+			continue
+		}
+		fmt.Fprintf(&b, "\t\tip saddr %s ip daddr %s udp dport 53 accept\n\t\tip saddr %s ip daddr %s tcp dport 53 accept\n", r, d, r, d)
+	}
+	for _, a := range p.Allow {
+		if a.CIDR == nil || a.Port <= 0 || a.Port > 65535 {
+			return "", fmt.Errorf("bad step allowance %v", a)
+		}
+		fmt.Fprintf(&b, "\t\tip saddr %s ip daddr %s tcp dport %d accept\n", r, a.CIDR, a.Port)
+	}
+	fmt.Fprintf(&b, "\t\tip saddr %s ip daddr @blocked drop\n", r)
+	if len(p.PublicPorts) > 0 {
+		var ports []string
+		for _, port := range p.PublicPorts {
+			if port <= 0 || port > 65535 {
+				return "", fmt.Errorf("bad public port %d", port)
+			}
+			ports = append(ports, fmt.Sprint(port))
+		}
+		fmt.Fprintf(&b, "\t\tip saddr %s tcp dport { %s } accept\n", r, strings.Join(ports, ", "))
+	}
+	if p.ProxyPort == 0 {
+		fmt.Fprintf(&b, "\t\tip saddr %s tcp dport { 80, 443 } accept\n", r)
+	}
+	fmt.Fprintf(&b, "\t\tip saddr %s drop\n\t}\n", r)
+	fmt.Fprintf(&b, "\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tip saddr %s ct state established,related accept\n", r)
+	if p.ProxyPort > 0 {
+		fmt.Fprintf(&b, "\t\tip saddr %s tcp dport %d accept\n", r, p.ProxyPort)
+	}
+	fmt.Fprintf(&b, "\t\tip saddr %s drop\n\t}\n}\n", r)
+	return b.String(), nil
+}
+
+// ResolvConf returns the IPv4 nameservers in a resolv.conf.
+func ResolvConf(path string) ([]net.IP, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []net.IP
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[0] == "nameserver" {
+			if ip := net.ParseIP(f[1]); ip != nil && ip.To4() != nil {
+				out = append(out, ip)
+			}
+		}
+	}
+	return out, nil
 }
 
 // CreateOffline makes a network namespace for the step id with only

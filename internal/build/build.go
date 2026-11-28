@@ -101,6 +101,8 @@ type Build struct {
 	ToolCaches   ToolCaches
 	Trusted      bool
 	ToolCacheTTL time.Duration
+	// Egress is the hosts steps may reach.
+	Egress []string
 	// NoCache reruns every step instead of using recorded results.
 	NoCache bool
 	Events  func(Event)
@@ -294,6 +296,7 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		req.Exclude = s.Outputs.Exclude
 	}
 	req.Offline = s.Network != nil && !*s.Network
+	req.Egress = b.Egress
 	if s.Timeout != "" {
 		if t, err := time.ParseDuration(s.Timeout); err == nil {
 			req.Timeout = t
