@@ -41,6 +41,61 @@ type Step struct {
 	// ToolCache names an incremental cache: a step that reruns starts from
 	// what it left last time (version 1).
 	ToolCache string `yaml:"tool-cache"`
+	// Cache bounds how long the step's results are used (version 1).
+	Cache *Cache `yaml:"cache"`
+}
+
+// Cache is `false`, never using a recorded result, or `{ttl: 7d}`, using
+// one only while it's younger than that.
+type Cache struct {
+	Disabled bool
+	TTL      string
+}
+
+// UnmarshalYAML takes a boolean or {ttl}.
+func (c *Cache) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		var on bool
+		if err := n.Decode(&on); err != nil {
+			return fmt.Errorf("cache: give false, or {ttl: 7d}")
+		}
+		c.Disabled = !on
+		return nil
+	}
+	var m struct {
+		TTL string `yaml:"ttl"`
+	}
+	dec := n.Decode
+	if err := dec(&m); err != nil {
+		return err
+	}
+	c.TTL = m.TTL
+	return nil
+}
+
+// MaxAge is how old a usable result may be: zero for no limit, and -1 for
+// a step that's never cached.
+func (c *Cache) MaxAge() time.Duration {
+	if c == nil {
+		return 0
+	}
+	if c.Disabled {
+		return -1
+	}
+	d, _ := ParseTTL(c.TTL)
+	return d
+}
+
+// ParseTTL reads durations such as 30m, 12h or 7d.
+func ParseTTL(s string) (time.Duration, error) {
+	if days, ok := strings.CutSuffix(s, "d"); ok {
+		n, err := time.ParseDuration(days + "h")
+		if err != nil {
+			return 0, err
+		}
+		return n * 24, nil
+	}
+	return time.ParseDuration(s)
 }
 
 // Outputs says what a step's layer leaves out (version 1).
@@ -229,6 +284,12 @@ func (d *Definition) Validate() []Problem {
 		v1(p+".services", len(s.Services) > 0, "running services in a step")
 		v1(p+".outputs", s.Outputs != nil, "outputs")
 		v1(p+".tool-cache", s.ToolCache != "", "tool-cache")
+		v1(p+".cache", s.Cache != nil, "cache")
+		if s.Cache != nil && !s.Cache.Disabled {
+			if ttl, err := ParseTTL(s.Cache.TTL); err != nil || ttl <= 0 {
+				add(p+".cache.ttl", "use a duration such as 12h or 7d")
+			}
+		}
 		if s.ToolCache != "" && !ValidName(s.ToolCache) {
 			add(p+".tool-cache", "tool cache names use lowercase letters, digits and dashes (up to 40)")
 		}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/source"
@@ -62,6 +63,9 @@ func (r *memResults) Get(_ context.Context, org, key string) (*results.Result, e
 func (r *memResults) Put(_ context.Context, org string, res results.Result) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if res.At.IsZero() {
+		res.At = time.Now()
+	}
 	r.m[org+res.Key] = res
 	return nil
 }
@@ -338,5 +342,39 @@ func TestForcingSteps(t *testing.T) {
 	}
 	if got := build(true); len(got) != 3 {
 		t.Errorf("no cache should run everything: %v", got)
+	}
+}
+
+func TestResultTTLs(t *testing.T) {
+	d := def(t, `
+version: 1
+base: debian@sha256:0000000000000000000000000000000000000000000000000000000000000000
+steps:
+  fresh: {run: fetch latest, cache: {ttl: 1h}}
+  always: {run: check the world, cache: false}
+  stable: {run: build it}
+`)
+	exec := &fakeExec{outputs: map[string]string{}, exits: map[string]int{}, reqs: map[string]step.Request{}}
+	res := &memResults{m: map[string]results.Result{}}
+	if _, err := run(t, d, nil, exec, res); err != nil {
+		t.Fatal(err)
+	}
+	exec.reset()
+	if _, err := run(t, d, nil, exec, res); err != nil {
+		t.Fatal(err)
+	}
+	if got := sortedCopy(exec.ran); len(got) != 1 || got[0] != "check the world" {
+		t.Fatalf("within the ttl, only the uncached step should run: %v", got)
+	}
+	for k, r := range res.m {
+		r.At = r.At.Add(-2 * time.Hour)
+		res.m[k] = r
+	}
+	exec.reset()
+	if _, err := run(t, d, nil, exec, res); err != nil {
+		t.Fatal(err)
+	}
+	if got := sortedCopy(exec.ran); len(got) != 2 {
+		t.Fatalf("past the ttl, the fresh step should run too: %v", got)
 	}
 }

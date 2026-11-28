@@ -323,10 +323,15 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 	})
 	d := &Done{Key: key, Inputs: inputs, Ancestors: ancestors}
 
-	if !b.NoCache && !b.Rerun[name] {
+	maxAge := s.Cache.MaxAge()
+	if !b.NoCache && !b.Rerun[name] && maxAge >= 0 {
 		r, err := b.Results.Get(ctx, b.Org, key)
 		if err != nil {
 			return nil, fmt.Errorf("step %s: looking up %s: %w", name, key, err)
+		}
+		if r != nil && maxAge > 0 && time.Since(r.At) > maxAge {
+			b.emit(Event{Step: name, Kind: "log", Log: fmt.Sprintf("[bree] the recorded result is older than its ttl (%s); running again", s.Cache.TTL)})
+			r = nil
 		}
 		if r != nil {
 			d.Base, d.Layer, d.Data, d.Cached = r.Base, r.Layer, r.Data, true

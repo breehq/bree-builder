@@ -3,6 +3,7 @@ package spec
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const pinned = "debian:bookworm-slim@sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -132,5 +133,23 @@ workspace:
 	}
 	if pg := rt.Services["pg"]; pg.Image != "registry/orgs/o/images/pg@sha256:c" || pg.Port != 5432 || pg.Capabilities[0] != "CHOWN" {
 		t.Fatalf("image service: %+v", pg)
+	}
+}
+
+func TestStepCache(t *testing.T) {
+	base := "version: 1\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps:\n"
+	d, ps := Parse([]byte(base + "  a: {run: x, cache: false}\n  b: {run: y, cache: {ttl: 7d}}\n  c: {run: z}\n"))
+	if len(ps) > 0 {
+		t.Fatalf("problems: %v", ps)
+	}
+	if d.Steps["a"].Cache.MaxAge() != -1 || d.Steps["b"].Cache.MaxAge() != 7*24*time.Hour || d.Steps["c"].Cache.MaxAge() != 0 {
+		t.Fatalf("ages: %v %v %v", d.Steps["a"].Cache.MaxAge(), d.Steps["b"].Cache.MaxAge(), d.Steps["c"].Cache.MaxAge())
+	}
+	if _, ps := Parse([]byte(base + "  a: {run: x, cache: {ttl: soon}}\n")); len(ps) == 0 {
+		t.Error("a bad ttl was accepted")
+	}
+	v0 := strings.Replace(base, "version: 1", "version: 0", 1)
+	if _, ps := Parse([]byte(v0 + "  a: {run: x, cache: false}\n")); len(ps) == 0 {
+		t.Error("cache was accepted in version 0")
 	}
 }
