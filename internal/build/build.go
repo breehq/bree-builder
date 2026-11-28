@@ -106,8 +106,10 @@ type Build struct {
 	ToolCacheTTL time.Duration
 	// Egress is the hosts steps may reach.
 	Egress []string
-	// NoCache reruns every step instead of using recorded results.
+	// NoCache reruns every step instead of using recorded results; Rerun
+	// reruns the steps named.
 	NoCache bool
+	Rerun   map[string]bool
 	Events  func(Event)
 }
 
@@ -321,7 +323,7 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 	})
 	d := &Done{Key: key, Inputs: inputs, Ancestors: ancestors}
 
-	if !b.NoCache {
+	if !b.NoCache && !b.Rerun[name] {
 		r, err := b.Results.Get(ctx, b.Org, key)
 		if err != nil {
 			return nil, fmt.Errorf("step %s: looking up %s: %w", name, key, err)

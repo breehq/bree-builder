@@ -85,6 +85,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /v0/orgs/{org}/sources/git", s.auth(s.fetchGit))
 	mux.Handle("POST /v0/orgs/{org}/sources/archive", s.auth(s.putArchive))
 	mux.Handle("POST /v0/orgs/{org}/builds", s.auth(s.build))
+	mux.Handle("GET /v0/orgs/{org}/tool-caches", s.auth(s.toolCaches))
+	mux.Handle("DELETE /v0/orgs/{org}/tool-caches/{name}", s.auth(s.evictToolCache))
 	return mux
 }
 
@@ -146,6 +148,9 @@ type buildRequest struct {
 	Build       string `json:"build"`
 	// Trusted builds write tool caches: the core sets it for the default branch.
 	Trusted bool `json:"trusted"`
+	// NoCache reruns every step; Rerun the steps named.
+	NoCache bool     `json:"no_cache"`
+	Rerun   []string `json:"rerun"`
 }
 
 // build runs one environment build and streams its events as NDJSON. The last
@@ -194,6 +199,13 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 	log := slog.With("org", org, "environment", req.Environment, "build", req.Build, "tree", req.Tree)
 	log.Info("build started")
 
+	for _, name := range req.Rerun {
+		if _, ok := def.Steps[name]; !ok {
+			// Headers are sent, so the refusal is the stream's last event.
+			ev.emit(map[string]any{"event": "failed", "message": fmt.Sprintf("there's no step %q to rerun", name)})
+			return
+		}
+	}
 	if s.cfg.Engine != nil {
 		if err := s.runEngine(r.Context(), org, req, def, ev); err != nil {
 			log.Warn("build failed", "error", err)
@@ -494,6 +506,7 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 	b := &build.Build{
 		Org: org, Def: def, Entries: entries, Images: e.Images, Inputs: e.Inputs, Results: e.Results, Executors: e.Executors,
 		ToolCaches: e.Results, Trusted: req.Trusted, Egress: e.Egress,
+		NoCache: req.NoCache, Rerun: setOf(req.Rerun),
 		Events: func(be build.Event) {
 			switch be.Kind {
 			case "started":
@@ -572,3 +585,58 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 }
 
 type steplayer = step.Layer
+
+func setOf(names []string) map[string]bool {
+	out := map[string]bool{}
+	for _, n := range names {
+		out[n] = true
+	}
+	return out
+}
+
+// toolCaches lists the organization's tool caches.
+func (s *Server) toolCaches(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Engine == nil {
+		fail(w, 409, "unsupported", "tool caches need the executors engine")
+		return
+	}
+	caches, err := s.cfg.Engine.Results.ToolCaches(r.Context(), r.PathValue("org"))
+	if err != nil {
+		fail(w, 502, "registry", err.Error())
+		return
+	}
+	type cache struct {
+		Name    string    `json:"name"`
+		Layers  int       `json:"layers"`
+		Bytes   int64     `json:"bytes"`
+		Created time.Time `json:"created"`
+	}
+	out := []cache{}
+	for _, c := range caches {
+		var n int64
+		for _, l := range c.Layers {
+			n += l.Size
+		}
+		out = append(out, cache{Name: c.Name, Layers: len(c.Layers), Bytes: n, Created: c.Created})
+	}
+	reply(w, 200, map[string]any{"tool_caches": out})
+}
+
+// evictToolCache empties a tool cache.
+func (s *Server) evictToolCache(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Engine == nil {
+		fail(w, 409, "unsupported", "tool caches need the executors engine")
+		return
+	}
+	name := r.PathValue("name")
+	if !spec.ValidName(name) {
+		fail(w, 400, "invalid", "invalid tool cache name")
+		return
+	}
+	if err := s.cfg.Engine.Results.EvictToolCache(r.Context(), r.PathValue("org"), name); err != nil {
+		fail(w, 502, "registry", err.Error())
+		return
+	}
+	slog.Info("tool cache evicted", "org", r.PathValue("org"), "tool_cache", name)
+	w.WriteHeader(http.StatusNoContent)
+}

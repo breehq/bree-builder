@@ -309,3 +309,34 @@ func sortedCopy(in []string) []string {
 	}
 	return out
 }
+
+func TestForcingSteps(t *testing.T) {
+	d := def(t, app)
+	exec := &fakeExec{outputs: map[string]string{}, exits: map[string]int{}, reqs: map[string]step.Request{}}
+	res := &memResults{m: map[string]results.Result{}}
+	files := map[string]string{"Gemfile": "g", "db/x": "m", "app/assets/a": "a"}
+	if _, err := run(t, d, files, exec, res); err != nil {
+		t.Fatal(err)
+	}
+	build := func(noCache bool, rerun ...string) []string {
+		exec.reset()
+		b := &Build{Org: "acme", Def: d, Entries: entries(files), Images: fakeImages{}, Inputs: fakeInputs{}, Results: res, Executors: exec, NoCache: noCache, Rerun: map[string]bool{}}
+		for _, r := range rerun {
+			b.Rerun[r] = true
+		}
+		if _, err := b.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return sortedCopy(exec.ran)
+	}
+	if got := build(false, "gems"); len(got) != 1 || got[0] != "bundle install" {
+		t.Errorf("rerunning gems, which makes the same layer, ran %v", got)
+	}
+	exec.outputs["bundle install"] = "different gems"
+	if got := build(false, "gems"); len(got) != 3 {
+		t.Errorf("rerunning gems into a new layer should rerun its children: %v", got)
+	}
+	if got := build(true); len(got) != 3 {
+		t.Errorf("no cache should run everything: %v", got)
+	}
+}
