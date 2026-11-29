@@ -73,7 +73,16 @@ func (k *InCluster) Review(ctx context.Context, token string) (string, error) {
 }
 
 // Client calls the Kubernetes API as the pod's service account.
-type Client struct{ http *http.Client }
+type Client struct {
+	http *http.Client
+	// base and token override the pod's own API server and identity.
+	base, token string
+}
+
+// NewClientAt returns a client for the API server at base, as token.
+func NewClientAt(base, token string, hc *http.Client) *Client {
+	return &Client{http: hc, base: base, token: token}
+}
 
 // NewClient returns a client for the API server the pod runs under.
 func NewClient() (*Client, error) {
@@ -102,9 +111,12 @@ func IsNotFound(err error) bool {
 
 // Do sends body as JSON to path and decodes the response into out.
 func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
-	own, err := os.ReadFile(sa + "/token")
-	if err != nil {
-		return err
+	own := []byte(c.token)
+	if c.base == "" {
+		var err error
+		if own, err = os.ReadFile(sa + "/token"); err != nil {
+			return err
+		}
 	}
 	var rdr *bytes.Reader
 	if body != nil {
@@ -116,13 +128,19 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 	} else {
 		rdr = bytes.NewReader(nil)
 	}
-	host := os.Getenv("KUBERNETES_SERVICE_HOST") + ":" + os.Getenv("KUBERNETES_SERVICE_PORT")
-	req, err := http.NewRequestWithContext(ctx, method, "https://"+host+path, rdr)
+	base := c.base
+	if base == "" {
+		base = "https://" + os.Getenv("KUBERNETES_SERVICE_HOST") + ":" + os.Getenv("KUBERNETES_SERVICE_PORT")
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, rdr)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(own)))
 	req.Header.Set("Content-Type", "application/json")
+	if method == http.MethodPatch {
+		req.Header.Set("Content-Type", "application/merge-patch+json")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err

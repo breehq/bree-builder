@@ -13,7 +13,8 @@ metadata: {name: bree-builder-token-review}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:auth-delegator}
 subjects: [{kind: ServiceAccount, name: bree-builder, namespace: bree-system}]
 ---
-# Executor pods, and the Secrets holding their tokens (ADR 0023).
+# Executor pods, the Secrets holding their tokens, and the claims holding
+# their caches (ADR 0023).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: bree-builder-executors, namespace: bree-system}
@@ -21,6 +22,9 @@ rules:
 - apiGroups: [""]
   resources: [pods, secrets]
   verbs: [create, get, list, delete]
+- apiGroups: [""]
+  resources: [persistentvolumeclaims]
+  verbs: [create, get, list, patch, delete]
 - apiGroups: [networking.k8s.io]
   resources: [networkpolicies]
   resourceNames: [bree-executor-ingress]
@@ -31,6 +35,17 @@ kind: RoleBinding
 metadata: {name: bree-builder-executors, namespace: bree-system}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: bree-builder-executors}
 subjects: [{kind: ServiceAccount, name: bree-builder, namespace: bree-system}]
+---
+# The operator's limits per organization: executors at once, of any size, and
+# the registry storage its step results and tool caches may hold. Organizations
+# without an entry under orgs get the default; zero or unset is no limit.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: bree-builder-quotas, namespace: bree-system}
+data:
+  quotas.yaml: |
+    default: {executors: 2, registry: 50Gi}
+    orgs: {}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -58,6 +73,7 @@ spec:
         - --engine=${ENGINE}
         - --executor-image=${EXECUTOR_IMAGE}
         - --registry-secret=bree-registry
+        - --quotas=/etc/bree-builder/quotas.yaml
         env: [{name: DOCKER_CONFIG, value: /etc/bree-registry}]
         ports: [{name: http, containerPort: 8080}]
         readinessProbe:
@@ -69,7 +85,10 @@ spec:
         volumeMounts:
         - {name: state, mountPath: /var/lib/bree-builder}
         - {name: registry, mountPath: /etc/bree-registry, readOnly: true}
+        - {name: quotas, mountPath: /etc/bree-builder, readOnly: true}
       volumes:
+      - name: quotas
+        configMap: {name: bree-builder-quotas}
       - name: registry
         secret: {secretName: bree-registry, items: [{key: .dockerconfigjson, path: config.json}]}
   volumeClaimTemplates:

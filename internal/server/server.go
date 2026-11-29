@@ -28,6 +28,7 @@ import (
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/jobs"
 	"github.com/benjaminwood/bree-builder/internal/kube"
+	"github.com/benjaminwood/bree-builder/internal/quota"
 	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/source"
 	"github.com/benjaminwood/bree-builder/internal/spec"
@@ -78,11 +79,16 @@ type Engine struct {
 	Usage *gc.Usage
 	// Explanations say why a step runs again.
 	Explanations *build.Explanations
-	Executors    build.Executors
-	Results      *results.Store
-	Images       *build.RegistryImages
-	Inputs       *build.SourceInputs
-	Assembler    *build.Assembler
+	// Quotas are the operator's limits; Storage each organization's measured
+	// registry storage, and Measure measures it when there's none yet.
+	Quotas    *quota.Quotas
+	Storage   *gc.Storage
+	Measure   func(ctx context.Context, org string) (int64, error)
+	Executors build.Executors
+	Results   *results.Store
+	Images    *build.RegistryImages
+	Inputs    *build.SourceInputs
+	Assembler *build.Assembler
 }
 
 type Server struct {
@@ -582,6 +588,9 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 	}); ok {
 		idler.SetIdle(org, time.Duration(req.ExecutorIdleSeconds)*time.Second)
 	}
+	if err := e.checkRegistry(ctx, org); err != nil {
+		return err
+	}
 	entries, err := s.cfg.Store.Entries(org, req.Tree)
 	if err != nil {
 		return err
@@ -736,4 +745,34 @@ func (s *Server) evictToolCache(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("tool cache evicted", "org_id", r.PathValue("org"), "tool_cache", name)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// checkRegistry refuses a build when the organization's registry storage is
+// at its quota.
+func (e *Engine) checkRegistry(ctx context.Context, org string) error {
+	l, err := e.Quotas.For(org)
+	if err != nil {
+		return err
+	}
+	limit, err := l.RegistryBytes()
+	if err != nil || limit == 0 {
+		return err
+	}
+	used, ok := e.Storage.Get(org)
+	if !ok {
+		b, err := e.Measure(ctx, org)
+		if err != nil {
+			return fmt.Errorf("measuring registry storage for its quota: %w", err)
+		}
+		if err := e.Storage.Set(org, b); err != nil {
+			return err
+		}
+		used = gc.Measured{Bytes: b, At: time.Now()}
+	}
+	if used.Bytes < limit {
+		return nil
+	}
+	slog.Warn("build refused: registry quota", "org_id", org, "bytes", used.Bytes, "quota", limit)
+	return fmt.Errorf("the organization's registry storage is at its quota (%s of %s, measured %s): results no build uses are deleted after the retention period, evicting tool caches frees space, or the install's operator can raise the quota",
+		quota.Size(used.Bytes), quota.Size(limit), used.At.UTC().Format(time.RFC3339))
 }

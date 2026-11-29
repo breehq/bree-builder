@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,9 +17,21 @@ type fakeStore struct {
 	tags    []string
 	caches  map[string]*results.ToolCache
 	deleted []string
+	blobs   map[string][]results.Blob
 }
 
-func (f *fakeStore) Tags(context.Context, string) ([]string, error) { return f.tags, nil }
+func (f *fakeStore) Tags(context.Context, string) ([]string, error) {
+	var out []string
+	for _, t := range f.tags {
+		if !slices.Contains(f.deleted, t) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) Blobs(_ context.Context, _, tag string) ([]results.Blob, error) {
+	return f.blobs[tag], nil
+}
 func (f *fakeStore) Delete(_ context.Context, _, tag string) error {
 	f.deleted = append(f.deleted, tag)
 	return nil
@@ -96,5 +109,37 @@ func TestCollectAgainstARegistry(t *testing.T) {
 	}
 	if r, err := s.Get(ctx, org, key); err != nil || r != nil {
 		t.Fatalf("a collected result is still there: %+v %v", r, err)
+	}
+}
+
+func TestStorageIsMeasuredAfterCollecting(t *testing.T) {
+	old, kept := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	store := &fakeStore{
+		tags:   []string{old, kept, "tool-cache-live"},
+		caches: map[string]*results.ToolCache{"live": {Name: "live", Created: time.Now()}},
+		blobs: map[string][]results.Blob{
+			old:               {{Digest: "c1", Size: 1}, {Digest: "gone", Size: 1000}},
+			kept:              {{Digest: "c2", Size: 1}, {Digest: "shared", Size: 100}},
+			"tool-cache-live": {{Digest: "c3", Size: 1}, {Digest: "shared", Size: 100}, {Digest: "tc", Size: 10}},
+		},
+	}
+	usage := &Usage{Dir: t.TempDir()}
+	usage.Touch("acme", old)
+	usage.used["acme"][old] = time.Now().Add(-40 * 24 * time.Hour).Unix()
+	usage.Touch("acme", kept)
+	dir := t.TempDir()
+	c := &Collector{Store: store, Usage: usage, Retention: 30 * 24 * time.Hour, ToolCacheTTL: 48 * time.Hour,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Storage: &Storage{Dir: dir}}
+	st, err := c.Collect(context.Background(), "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Distinct blobs of what's left: c2, shared, c3, tc.
+	if st.Bytes != 112 {
+		t.Fatalf("bytes %d", st.Bytes)
+	}
+	m, ok := (&Storage{Dir: dir}).Get("acme")
+	if !ok || m.Bytes != 112 {
+		t.Fatalf("persisted %+v %v", m, ok)
 	}
 }

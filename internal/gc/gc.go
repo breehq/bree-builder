@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -28,6 +29,87 @@ type Store interface {
 	Get(ctx context.Context, org, key string) (*results.Result, error)
 	Put(ctx context.Context, org string, r results.Result) error
 	GetToolCacheRaw(ctx context.Context, org, name string) (*results.ToolCache, error)
+	Blobs(ctx context.Context, org, tag string) ([]results.Blob, error)
+}
+
+// Measure is the bytes of the distinct blobs an organization's step results
+// and tool caches reference.
+func Measure(ctx context.Context, s Store, org string) (int64, error) {
+	tags, err := s.Tags(ctx, org)
+	if err != nil {
+		return 0, err
+	}
+	seen := map[string]bool{}
+	var total int64
+	for _, tag := range tags {
+		blobs, err := s.Blobs(ctx, org, tag)
+		if err != nil {
+			return 0, err
+		}
+		for _, b := range blobs {
+			if !seen[b.Digest] {
+				seen[b.Digest] = true
+				total += b.Size
+			}
+		}
+	}
+	return total, nil
+}
+
+// Storage remembers each organization's last measured registry storage, in
+// a file under Dir.
+type Storage struct {
+	Dir string
+
+	mu sync.Mutex
+	m  map[string]Measured
+}
+
+// Measured is a measurement and when it was taken.
+type Measured struct {
+	Bytes int64     `json:"bytes"`
+	At    time.Time `json:"at"`
+}
+
+func (s *Storage) path() string { return filepath.Join(s.Dir, "storage.json") }
+
+func (s *Storage) loadLocked() {
+	if s.m != nil {
+		return
+	}
+	s.m = map[string]Measured{}
+	if data, err := os.ReadFile(s.path()); err == nil {
+		_ = json.Unmarshal(data, &s.m)
+	}
+}
+
+// Get returns org's last measurement, if there's one.
+func (s *Storage) Get(org string) (Measured, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	m, ok := s.m[org]
+	return m, ok
+}
+
+// Set records a measurement.
+func (s *Storage) Set(org string, bytes int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	s.m[org] = Measured{Bytes: bytes, At: time.Now().UTC()}
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(s.m)
+	if err != nil {
+		return err
+	}
+	tmp := s.path() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path())
 }
 
 // Usage remembers when each organization's step results were last used, in
@@ -135,11 +217,15 @@ type Collector struct {
 	// ToolCacheTTL is how long a tool cache is used; older ones are deleted.
 	ToolCacheTTL time.Duration
 	Log          *slog.Logger
+	// Storage, when set, records each organization's storage after collecting.
+	Storage *Storage
 }
 
 // Stats is what one pass deleted.
 type Stats struct {
 	Results, ToolCaches int
+	// Bytes is the storage left after collecting, when measured.
+	Bytes int64
 }
 
 // Collect makes one pass over an organization.
@@ -184,7 +270,18 @@ func (c *Collector) Collect(ctx context.Context, org string) (Stats, error) {
 			st.ToolCaches++
 		}
 	}
-	return st, c.Usage.Flush()
+	if err := c.Usage.Flush(); err != nil {
+		return st, err
+	}
+	if c.Storage != nil {
+		if st.Bytes, err = Measure(ctx, c.Store, org); err != nil {
+			return st, fmt.Errorf("measuring storage: %w", err)
+		}
+		if err := c.Storage.Set(org, st.Bytes); err != nil {
+			return st, err
+		}
+	}
+	return st, nil
 }
 
 // Run collects every organization each interval until ctx ends.
@@ -198,9 +295,7 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 				c.Log.Warn("collecting", "org_id", org, "error", err)
 				continue
 			}
-			if st.Results+st.ToolCaches > 0 {
-				c.Log.Info("collected", "org_id", org, "results", st.Results, "tool_caches", st.ToolCaches)
-			}
+			c.Log.Info("collected", "org_id", org, "results", st.Results, "tool_caches", st.ToolCaches, "bytes", st.Bytes)
 		}
 		select {
 		case <-ctx.Done():

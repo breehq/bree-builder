@@ -4,11 +4,13 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/benjaminwood/bree-builder/internal/gitsource"
 	"github.com/benjaminwood/bree-builder/internal/images"
 	"github.com/benjaminwood/bree-builder/internal/kube"
+	"github.com/benjaminwood/bree-builder/internal/quota"
 	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/server"
 	"github.com/benjaminwood/bree-builder/internal/source"
@@ -39,12 +42,15 @@ func main() {
 	engine := flag.String("engine", "buildkit", "what runs steps: buildkit, or executors (ADR 0023)")
 	execImage := flag.String("executor-image", "", "bree-executor's image")
 	execNS := flag.String("executor-namespace", "bree-system", "namespace executor pods run in")
-	execState := flag.String("executor-state-dir", "/var/lib/bree/executors", "node directory holding each organization's executor cache")
+	execClass := flag.String("executor-storage-class", "", "StorageClass of executors' cache claims; empty is the cluster's default (prefer a local class that binds on first use)")
+	execCacheSize := flag.String("executor-cache-size", "50Gi", "size of each executor's cache claim (Mi or Gi)")
+	execCacheAge := flag.Duration("executor-cache-max-age", 14*24*time.Hour, "how long an extracted layer, or a cache claim, nothing uses is kept")
 	execMax := flag.Int("executor-max-per-org", 1, "executors an organization may have at once")
 	execIdle := flag.Duration("executor-idle", 10*time.Minute, "how long an idle executor is kept")
 	execCPU := flag.String("executor-cpu", "", "CPU an executor pod requests")
 	execMem := flag.String("executor-memory", "", "memory an executor pod requests")
 	execTier := flag.String("executor-tier", "privileged", "how executor pods are isolated")
+	quotasPath := flag.String("quotas", "", "YAML file of per-organization quotas (executors, registry); none means no limits")
 	retention := flag.Duration("result-retention", 30*24*time.Hour, "how long a step result nothing uses is kept")
 	gcEvery := flag.Duration("gc-interval", 6*time.Hour, "how often the registry is collected")
 	registrySecret := flag.String("registry-secret", "", "Docker config Secret executors reach the registry with")
@@ -98,6 +104,13 @@ func main() {
 		if *insecure {
 			execArgs = append(execArgs, "--insecure-registry")
 		}
+		cacheBytes, err := sizeBytes(*execCacheSize)
+		if err != nil {
+			slog.Error("bad flag", "flag", "executor-cache-size", "error", err)
+			os.Exit(2)
+		}
+		// Headroom for steps' work directories, which share the claim.
+		execArgs = append(execArgs, fmt.Sprintf("--cache-budget=%d", cacheBytes*7/10), "--cache-max-age="+execCacheAge.String())
 		var egressHosts []string
 		for _, h := range strings.Split(*stepEgress, ",") {
 			if h = strings.TrimSpace(h); h != "" {
@@ -105,7 +118,13 @@ func main() {
 			}
 		}
 		usage := &gc.Usage{Dir: filepath.Join(*state, "usage")}
-		collector := &gc.Collector{Store: steps, Usage: usage, Retention: *retention, ToolCacheTTL: 48 * time.Hour, Log: slog.Default()}
+		storage := &gc.Storage{Dir: filepath.Join(*state, "storage")}
+		quotas := &quota.Quotas{Path: *quotasPath}
+		if _, err := quotas.For(""); err != nil {
+			slog.Error("quotas", "error", err)
+			os.Exit(2)
+		}
+		collector := &gc.Collector{Store: steps, Usage: usage, Retention: *retention, ToolCacheTTL: 48 * time.Hour, Log: slog.Default(), Storage: storage}
 		go collector.Run(context.Background(), *gcEvery)
 		go func() {
 			for range time.Tick(time.Minute) {
@@ -116,19 +135,25 @@ func main() {
 		}()
 		pool := &executors.Pool{Kube: kc, Log: slog.Default(), Cfg: executors.Config{
 			Namespace: *execNS, Image: *execImage, Tier: executors.Tier(*execTier), Args: execArgs,
-			StateDir: *execState, MaxPerOrg: *execMax, IdleTTL: *execIdle, CPU: *execCPU, Memory: *execMem,
+			Limit: func(org string) (int, error) {
+				l, err := quotas.For(org)
+				return l.Executors, err
+			},
+			StorageClass: *execClass, CacheSize: *execCacheSize, CacheMaxAge: *execCacheAge, MaxPerOrg: *execMax, IdleTTL: *execIdle, CPU: *execCPU, Memory: *execMem,
 			RegistrySecret: *registrySecret,
 		}}
 		go pool.Start(context.Background())
 		cfg.Engine = &server.Engine{
 			Explanations: &build.Explanations{Dir: filepath.Join(*state, "explanations")},
-			Usage:        usage,
-			Egress:       egressHosts,
-			Executors:    pool,
-			Results:      steps,
-			Images:       &build.RegistryImages{Copier: copier, Steps: steps},
-			Inputs:       &build.SourceInputs{Sources: store, Blobs: steps, Dir: filepath.Join(work, "inputs")},
-			Assembler:    &build.Assembler{Steps: steps, Push: *push, Pull: *pull, Insecure: *insecure},
+			Quotas:       quotas, Storage: storage,
+			Measure:   func(ctx context.Context, org string) (int64, error) { return gc.Measure(ctx, steps, org) },
+			Usage:     usage,
+			Egress:    egressHosts,
+			Executors: pool,
+			Results:   steps,
+			Images:    &build.RegistryImages{Copier: copier, Steps: steps},
+			Inputs:    &build.SourceInputs{Sources: store, Blobs: steps, Dir: filepath.Join(work, "inputs")},
+			Assembler: &build.Assembler{Steps: steps, Push: *push, Pull: *pull, Insecure: *insecure},
 		}
 	}
 
@@ -150,4 +175,18 @@ func main() {
 		slog.Error("serve failed", "error", err)
 		os.Exit(1)
 	}
+}
+
+// sizeBytes reads a size such as 50Gi or 512Mi.
+func sizeBytes(s string) (int64, error) {
+	for suffix, shift := range map[string]uint{"Gi": 30, "Mi": 20} {
+		if n, ok := strings.CutSuffix(s, suffix); ok {
+			v, err := strconv.ParseInt(n, 10, 64)
+			if err != nil || v <= 0 {
+				break
+			}
+			return v << shift, nil
+		}
+	}
+	return 0, fmt.Errorf("%q isn't a size such as 50Gi or 512Mi", s)
 }

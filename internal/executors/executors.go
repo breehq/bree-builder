@@ -39,10 +39,19 @@ type Config struct {
 	Tier      Tier
 	// Args are passed to every executor, after the organization's own.
 	Args []string
-	// StateDir is the node directory holding each organization's cache.
-	StateDir string
-	// MaxPerOrg bounds an organization's executors.
+	// StorageClass is the class of the claims holding executors' layer
+	// caches; empty is the cluster's default. A local class binding on first
+	// use (WaitForFirstConsumer) keeps a cache on its node, and the next
+	// executor using the claim is scheduled there.
+	StorageClass string
+	// CacheSize is each claim's size.
+	CacheSize string
+	// CacheMaxAge is how long a claim no executor uses is kept.
+	CacheMaxAge time.Duration
+	// MaxPerOrg bounds an organization's executors, of every size, unless
+	// Limit gives its own quota.
 	MaxPerOrg int
+	Limit     func(org string) (int, error)
 	// IdleTTL is how long an executor waits for work before it's deleted.
 	IdleTTL time.Duration
 	CPU     string
@@ -61,8 +70,6 @@ type Pool struct {
 	mu    sync.Mutex
 	pods  map[string]*pod
 	start sync.Once
-	// nodes is where each organization's executor last ran: its cache is there.
-	nodes map[string]string
 	// idle overrides IdleTTL per organization.
 	idle map[string]time.Duration
 }
@@ -100,8 +107,9 @@ func (p *Pool) checkPolicy(ctx context.Context) error {
 
 type pod struct {
 	name, org, token, addr string
-	// class names the size the executor was made for.
+	// class names the size the executor was made for; claim holds its cache.
 	class    string
+	claim    string
 	inUse    int
 	ready    bool
 	lastUsed time.Time
@@ -126,18 +134,35 @@ func (p *Pool) Acquire(ctx context.Context, org string, size build.Size) (build.
 	if err := p.checkPolicy(ctx); err != nil {
 		return nil, nil, err
 	}
+	limit := max(p.Cfg.MaxPerOrg, 1)
+	if p.Cfg.Limit != nil {
+		n, err := p.Cfg.Limit(org)
+		if err != nil {
+			return nil, nil, err
+		}
+		if n > 0 {
+			limit = n
+		}
+	}
+	dropped := false
 	for {
 		p.mu.Lock()
 		if p.pods == nil {
 			p.pods = map[string]*pod{}
 		}
-		var pending *pod
-		count := 0
+		var pending, idleOther *pod
+		total := 0
 		for _, e := range p.pods {
-			if e.org != org || e.class != class {
+			if e.org != org {
 				continue
 			}
-			count++
+			total++
+			if e.class != class {
+				if e.ready && e.inUse == 0 {
+					idleOther = e
+				}
+				continue
+			}
 			if e.ready && e.inUse == 0 {
 				e.inUse++
 				e.lastUsed = time.Now()
@@ -148,8 +173,19 @@ func (p *Pool) Acquire(ctx context.Context, org string, size build.Size) (build.
 				pending = e
 			}
 		}
-		if pending == nil && count < max(p.Cfg.MaxPerOrg, 1) {
-			e := &pod{org: org, class: class}
+		if pending == nil && total >= limit && idleOther != nil {
+			// At its quota: an idle executor of another size makes room.
+			delete(p.pods, idleOther.name)
+			p.mu.Unlock()
+			p.Log.Info("executor deleted for another size", "org_id", org, "pod", idleOther.name, "size", idleOther.class, "for", class)
+			if err := p.delete(ctx, idleOther.name); err != nil {
+				return nil, nil, err
+			}
+			p.touchClaim(ctx, idleOther.claim)
+			continue
+		}
+		if pending == nil && total < limit {
+			e := &pod{org: org, class: class, claim: p.freeClaim(org, class)}
 			e.name = "bree-exec-" + randHex(6)
 			p.pods[e.name] = e
 			p.mu.Unlock()
@@ -158,6 +194,16 @@ func (p *Pool) Acquire(ctx context.Context, org string, size build.Size) (build.
 				delete(p.pods, e.name)
 				p.mu.Unlock()
 				_ = p.delete(context.Background(), e.name)
+				var stuck *unplaceable
+				if errors.As(err, &stuck) && !dropped {
+					// The cache is disposable: start a fresh one wherever there's room.
+					p.Log.Warn("executor cache dropped: its node can't take the executor", "org_id", org, "claim", e.claim, "reason", stuck.reason)
+					if err := p.deleteClaim(context.Background(), e.claim); err != nil {
+						return nil, nil, err
+					}
+					dropped = true
+					continue
+				}
 				return nil, nil, err
 			}
 			continue
@@ -194,7 +240,10 @@ func (p *Pool) releaser(e *pod) func(error) {
 func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 	e.token = randHex(32)
 	ns := p.Cfg.Namespace
-	labels := map[string]string{"app": "bree-executor", "bree.dev/org": e.org, "bree.dev/size": e.class}
+	labels := map[string]string{"app": "bree-executor", "bree.dev/org": e.org, "bree.dev/size": e.class, "bree.dev/cache": e.claim}
+	if err := p.ensureClaim(ctx, e); err != nil {
+		return err
+	}
 	secret := map[string]any{
 		"apiVersion": "v1", "kind": "Secret",
 		"metadata":   map[string]any{"name": e.name, "labels": labels},
@@ -227,7 +276,7 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 	}
 	volumes := []any{
 		map[string]any{"name": "token", "secret": map[string]any{"secretName": e.name}},
-		map[string]any{"name": "state", "hostPath": map[string]any{"path": strings.TrimRight(p.Cfg.StateDir, "/") + "/" + e.org + "/" + e.class, "type": "DirectoryOrCreate"}},
+		map[string]any{"name": "state", "persistentVolumeClaim": map[string]any{"claimName": e.claim}},
 	}
 	mounts := []any{
 		map[string]any{"name": "token", "mountPath": "/etc/bree-executor", "readOnly": true},
@@ -251,13 +300,6 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 			"restartPolicy":                 "Never",
 			"imagePullSecrets":              pullSecrets,
 			"terminationGracePeriodSeconds": 30,
-			// One per organization and size per node: they share its cache directory.
-			"affinity": map[string]any{"nodeAffinity": p.cacheAffinity(e.org), "podAntiAffinity": map[string]any{
-				"requiredDuringSchedulingIgnoredDuringExecution": []any{map[string]any{
-					"labelSelector": map[string]any{"matchLabels": map[string]string{"app": "bree-executor", "bree.dev/org": e.org, "bree.dev/size": e.class}},
-					"topologyKey":   "kubernetes.io/hostname",
-				}},
-			}},
 			"containers": []any{map[string]any{
 				"name": "executor", "image": p.Cfg.Image, "args": args,
 				"ports":           []any{map[string]any{"containerPort": 8080, "name": "api"}},
@@ -276,6 +318,7 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 	}
 	p.Log.Info("executor created", "org_id", e.org, "pod", e.name)
 	deadline := time.Now().Add(3 * time.Minute)
+	var unschedulable time.Time
 	for {
 		var got struct {
 			Spec struct {
@@ -285,7 +328,7 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 				Phase      string `json:"phase"`
 				PodIP      string `json:"podIP"`
 				Conditions []struct {
-					Type, Status string
+					Type, Status, Reason, Message string
 				} `json:"conditions"`
 			} `json:"status"`
 		}
@@ -297,13 +340,20 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 				p.mu.Lock()
 				e.addr = "http://" + got.Status.PodIP + ":8080"
 				e.ready = true
-				if p.nodes == nil {
-					p.nodes = map[string]string{}
-				}
-				p.nodes[e.org] = got.Spec.NodeName
 				p.mu.Unlock()
 				p.Log.Info("executor ready", "org_id", e.org, "pod", e.name, "node", got.Spec.NodeName, "seconds", time.Since(created).Seconds())
 				return nil
+			}
+		}
+		for _, c := range got.Status.Conditions {
+			if c.Type != "PodScheduled" || c.Status != "False" || c.Reason != "Unschedulable" {
+				continue
+			}
+			if unschedulable.IsZero() {
+				unschedulable = time.Now()
+			}
+			if time.Since(unschedulable) > UnschedulableWait {
+				return &unplaceable{reason: c.Message}
 			}
 		}
 		if got.Status.Phase == "Failed" || got.Status.Phase == "Succeeded" {
@@ -331,23 +381,6 @@ func (p *Pool) delete(ctx context.Context, name string) error {
 		err2 = nil
 	}
 	return errors.Join(err1, err2)
-}
-
-// cacheAffinity prefers the node an organization's last executor ran on,
-// where its extracted layers are.
-func (p *Pool) cacheAffinity(org string) map[string]any {
-	p.mu.Lock()
-	node := p.nodes[org]
-	p.mu.Unlock()
-	if node == "" {
-		return map[string]any{}
-	}
-	return map[string]any{"preferredDuringSchedulingIgnoredDuringExecution": []any{map[string]any{
-		"weight": 100,
-		"preference": map[string]any{"matchExpressions": []any{map[string]any{
-			"key": "kubernetes.io/hostname", "operator": "In", "values": []string{node},
-		}}},
-	}}}
 }
 
 // Start adopts the executors a previous builder left running, then starts
@@ -413,11 +446,7 @@ func (p *Pool) adopt(ctx context.Context) (int, error) {
 			class = "default"
 		}
 		p.pods[item.Metadata.Name] = &pod{name: item.Metadata.Name, org: org, token: token, class: class,
-			addr: "http://" + item.Status.PodIP + ":8080", ready: true, lastUsed: time.Now()}
-		if p.nodes == nil {
-			p.nodes = map[string]string{}
-		}
-		p.nodes[org] = item.Spec.NodeName
+			claim: item.Metadata.Labels["bree.dev/cache"], addr: "http://" + item.Status.PodIP + ":8080", ready: true, lastUsed: time.Now()}
 		p.mu.Unlock()
 		n++
 	}
@@ -465,8 +494,12 @@ func (p *Pool) reap() {
 				if err := p.delete(ctx, name); err != nil {
 					p.Log.Warn("deleting executor", "pod", name, "error", err)
 				}
+				if known && e.claim != "" {
+					p.touchClaim(ctx, e.claim)
+				}
 			}
 		}
+		p.collectClaims(ctx)
 		cancel()
 	}
 }
