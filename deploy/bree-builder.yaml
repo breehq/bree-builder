@@ -1,7 +1,6 @@
 # bree-builder: builds environments for bree-core (ADRs 0016, 0023). Substituted
-# by the home repo's bin/dev: ${IMAGE}, ${BUILDKIT}, ${PUSH_PREFIX},
-# ${PULL_PREFIX}, ${CACHE_PREFIX}, ${AGENT_LAYER}, ${INSECURE}, ${ENGINE},
-# ${EXECUTOR_IMAGE}.
+# by the home repo's bin/dev: ${IMAGE}, ${PUSH_PREFIX}, ${PULL_PREFIX},
+# ${AGENT_LAYER}, ${INSECURE}, ${EXECUTOR_IMAGE}.
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: bree-builder, namespace: bree-system}
@@ -64,13 +63,10 @@ spec:
       - name: bree-builder
         image: ${IMAGE}
         args:
-        - --buildkit=${BUILDKIT}
         - --push-prefix=${PUSH_PREFIX}
         - --pull-prefix=${PULL_PREFIX}
-        - --cache-prefix=${CACHE_PREFIX}
         - --agent-layer=${AGENT_LAYER}
         - --insecure-registries=${INSECURE}
-        - --engine=${ENGINE}
         - --executor-image=${EXECUTOR_IMAGE}
         - --registry-secret=bree-registry
         - --quotas=/etc/bree-builder/quotas.yaml

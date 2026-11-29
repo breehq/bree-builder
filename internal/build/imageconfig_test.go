@@ -1,4 +1,4 @@
-package compile
+package build
 
 import (
 	"bytes"
@@ -9,13 +9,13 @@ import (
 
 func TestConfigIsDeterministic(t *testing.T) {
 	base := []byte(`{"architecture":"amd64","os":"linux","config":{"Env":["PATH=/usr/bin","LANG=C"]}}`)
-	p := Plan{Definition: &spec.Definition{Env: map[string]string{"B": "2", "A": "1", "C": "3"}}}
-	first, err := p.config(base)
+	def := &spec.Definition{Env: map[string]string{"B": "2", "A": "1", "C": "3"}}
+	first, err := ImageConfig(def, base)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 50 {
-		again, _ := p.config(base)
+		again, _ := ImageConfig(def, base)
 		if !bytes.Equal(first, again) {
 			t.Fatalf("the config changed between runs:\n%s\n%s", first, again)
 		}

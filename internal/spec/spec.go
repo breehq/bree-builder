@@ -30,10 +30,11 @@ type Definition struct {
 }
 
 type Step struct {
-	Run     string            `yaml:"run"`
-	Needs   []string          `yaml:"needs"`
-	Inputs  Inputs            `yaml:"inputs"`
-	Env     map[string]string `yaml:"env"`
+	Run    string            `yaml:"run"`
+	Needs  []string          `yaml:"needs"`
+	Inputs Inputs            `yaml:"inputs"`
+	Env    map[string]string `yaml:"env"`
+	// Caches is refused, with what replaces it.
 	Caches  map[string]string `yaml:"caches"`
 	Network *bool             `yaml:"network"`
 	Timeout string            `yaml:"timeout"`
@@ -319,13 +320,8 @@ func (d *Definition) Validate() []Problem {
 			}
 		}
 		checkEnv(s.Env, p+".env", add)
-		for _, c := range sortedKeys(s.Caches) {
-			if !ValidName(c) {
-				add(p+".caches."+c, "cache names use lowercase letters, digits and dashes")
-			}
-			if !path.IsAbs(s.Caches[c]) {
-				add(p+".caches."+c, "the path must be absolute")
-			}
+		if len(s.Caches) > 0 {
+			add(p+".caches", "caches are gone: give the step a tool-cache (version 1), which keeps what it installs between runs")
 		}
 		if s.Timeout != "" {
 			if t, err := time.ParseDuration(s.Timeout); err != nil || t <= 0 {

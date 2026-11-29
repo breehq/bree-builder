@@ -27,9 +27,14 @@ func layerOf(s string) *step.Layer {
 	return &step.Layer{DiffID: "sha256:" + hash("diff "+s), Digest: "sha256:" + hash("blob "+s), Size: int64(len(s))}
 }
 
-type fakeImages struct{}
+// fakeImages resolves every image except those in fail, which fail with
+// the message given.
+type fakeImages struct{ fail map[string]string }
 
-func (fakeImages) Resolve(_ context.Context, _, ref string) (Image, error) {
+func (f fakeImages) Resolve(_ context.Context, _, ref string) (Image, error) {
+	if msg, ok := f.fail[ref]; ok {
+		return Image{}, errors.New(msg)
+	}
 	return Image{Ref: ref, Layers: []step.Layer{*layerOf("image " + ref)}, Env: []string{"PATH=/bin"}, Cmd: []string{"serve"}}, nil
 }
 
@@ -460,5 +465,22 @@ func TestConcurrentBuildsRunAKeyOnce(t *testing.T) {
 	}
 	if f.tries != 1 {
 		t.Errorf("the step ran %d times", f.tries)
+	}
+}
+
+func TestAServiceImageThatCantBeCopiedFailsItsStep(t *testing.T) {
+	d := def(t, app)
+	exec := &fakeExec{outputs: map[string]string{}, exits: map[string]int{}, reqs: map[string]step.Request{}}
+	b := &Build{Org: "acme", Def: d, Entries: entries(map[string]string{"Gemfile": "g"}), Inputs: fakeInputs{},
+		Images:  fakeImages{fail: map[string]string{d.Services["postgres"].Image: "manifest unknown"}},
+		Results: &memResults{m: map[string]results.Result{}}, Executors: exec}
+	_, err := b.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "service postgres: manifest unknown") {
+		t.Fatalf("err = %v", err)
+	}
+	for _, ran := range exec.ran {
+		if ran == "bin/rails db:prepare" {
+			t.Fatal("the step without its service ran")
+		}
 	}
 }

@@ -20,7 +20,6 @@ steps:
     needs: [ruby]
     run: bundle install
     inputs: [Gemfile, Gemfile.lock, "!vendor/**"]
-    caches: {bundler: /usr/local/bundle/cache}
     timeout: 10m
   ruby:
     run: bin/install-ruby
@@ -86,7 +85,7 @@ workspace:
 		"steps.c.run: required",
 		`steps.c.needs: no step named "missing"`,
 		"steps.c.timeout: use a duration such as 10m",
-		"steps.c.caches.x: the path must be absolute",
+		"steps.c.caches: caches are gone: give the step a tool-cache (version 1), which keeps what it installs between runs",
 		"services.db: say how to tell it's ready: ready (a command that exits 0) or port (accepting connections)",
 		"services.db.capabilities: only for image services; a run service has the workspace's capabilities",
 		"services.both: give either run (a command in the workspace) or image (a container beside it), not both",

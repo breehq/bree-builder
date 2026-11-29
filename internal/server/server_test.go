@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -30,67 +28,19 @@ const core = "system:serviceaccount:bree-system:bree-core"
 const org = "01a21950-1316-725b-8c44-feca8da3d291"
 
 func setup(t *testing.T) *httptest.Server {
-	srv, _ := setupWith(t, nil)
+	srv, _ := setupWith(t)
 	return srv
 }
 
-func setupWith(t *testing.T, imgs failingCopier) (*httptest.Server, *source.Store) {
+func setupWith(t *testing.T) (*httptest.Server, *source.Store) {
 	store := &source.Store{Root: t.TempDir()}
 	srv := httptest.NewServer(New(Config{
 		Caller: core,
 		Store:  store,
-		Work:   t.TempDir(),
 		Review: reviewer{"core-token": core, "other-token": "system:serviceaccount:default:default"},
-		Images: imgs,
 	}).Handler())
 	t.Cleanup(srv.Close)
 	return srv, store
-}
-
-type failingCopier map[string]string
-
-func (f failingCopier) Copy(_ context.Context, _, src string) (string, bool, error) {
-	return "", false, errors.New(f[src])
-}
-
-func TestABuildFailsWhenAServiceImageCantBeCopied(t *testing.T) {
-	image := "postgres:17@sha256:" + strings.Repeat("a", 64)
-	srv, store := setupWith(t, failingCopier{image: "manifest unknown"})
-	def := "version: 0\nbase: debian@sha256:" + strings.Repeat("b", 64) + "\nsteps: {a: {run: x}}\n" +
-		"services: {db: {image: \"" + image + "\", port: 5432}}\n"
-	sum := sha256.Sum256([]byte(def))
-	hash := hex.EncodeToString(sum[:])
-	if err := store.PutBlob(org, hash, strings.NewReader(def)); err != nil {
-		t.Fatal(err)
-	}
-	tree, err := store.PutTree(org, []source.Entry{{Path: ".bree/environments/web.yml", Mode: 0o644, Hash: hash, Size: int64(len(def))}})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	req, _ := http.NewRequest("POST", srv.URL+"/v0/orgs/"+org+"/builds", strings.NewReader(`{"environment":"web","tree":"`+tree+`","build":"b1"}`))
-	req.Header.Set("Authorization", "Bearer core-token")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var events []map[string]any
-	dec := json.NewDecoder(resp.Body)
-	for dec.More() {
-		var e map[string]any
-		if err := dec.Decode(&e); err != nil {
-			t.Fatal(err)
-		}
-		events = append(events, e)
-	}
-	last := events[len(events)-1]
-	if last["event"] != "failed" || last["message"] != "service db: manifest unknown" {
-		t.Fatalf("events: %v", events)
-	}
-	if step := events[len(events)-2]; step["step"] != "service db" || step["status"] != "failed" {
-		t.Fatalf("events: %v", events)
-	}
 }
 
 func call(t *testing.T, srv *httptest.Server, token, method, path, body string) (int, map[string]any) {
@@ -172,5 +122,25 @@ func TestAnArchiveIsStoredWithItsEnvironmentsDigests(t *testing.T) {
 	}
 	if web(deps) == web(first) {
 		t.Fatal("an input change kept the digest")
+	}
+}
+
+func TestABuildNeedsItsDefinitionInTheTree(t *testing.T) {
+	srv, store := setupWith(t)
+	const x = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881" // sha256("x")
+	if err := store.PutBlob(org, x, strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := store.PutTree(org, []source.Entry{{Path: "README.md", Mode: 0o644, Hash: x, Size: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/builds", `{"environment":"web","tree":"`+tree+`"}`)
+	if code != 422 || !strings.Contains(body["message"].(string), ".bree/environments/web.yml") {
+		t.Fatalf("%d %v", code, body)
+	}
+	code, _ = call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/builds", `{"environment":"web","tree":"`+strings.Repeat("f", 64)+`"}`)
+	if code != 404 {
+		t.Fatalf("unknown tree: %d", code)
 	}
 }
