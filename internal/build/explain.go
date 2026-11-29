@@ -88,7 +88,7 @@ func (e *Explanations) Why(org, env, step string, parts map[string]any) string {
 		"run": "its command", "env": "its environment variables", "cwd": "its working directory",
 		"exclude": "its outputs", "offline": "its network", "base": "the base image",
 		"layers": "what the steps it needs made", "services": "its services or their data",
-		"rules": "the builder's rules",
+		"rules": "the builder's rules", "secrets": "its secrets or their versions",
 	}
 	keys := make([]string, 0, len(labels))
 	for k := range labels {

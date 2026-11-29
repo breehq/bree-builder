@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -52,6 +53,10 @@ func (p Policy) Allows(host string) bool {
 type Session struct {
 	Org, Step string
 	Policy    Policy
+	// Credentials are added to HTTPS requests to their hosts, which the
+	// proxy intercepts with CA.
+	Credentials []Credential
+	CA          *CA
 	// Log receives a line for each refused connection.
 	Log func(string)
 
@@ -65,6 +70,8 @@ type Record struct {
 	Port     int    `json:"port"`
 	Decision string `json:"decision"`
 	Reason   string `json:"reason,omitempty"`
+	// Credential names the secret added to its requests.
+	Credential string `json:"credential,omitempty"`
 }
 
 // Summary is a record with how many connections it covers.
@@ -111,6 +118,8 @@ type Proxy struct {
 	Resolve func(ctx context.Context, host string) ([]net.IP, error)
 	// Blocked reports addresses no step may reach.
 	Blocked func(net.IP) bool
+	// Roots verify intercepted hosts; nil is the system's.
+	Roots *x509.CertPool
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -200,6 +209,12 @@ func (p *Proxy) handle(c *net.TCPConn) {
 	if err != nil {
 		refuse(err.Error())
 		return
+	}
+	if isTLS && s.CA != nil {
+		if cred := s.credential(host); cred != nil {
+			p.intercept(c, head, host, ip, port, cred, s)
+			return
+		}
 	}
 	upstream, err := net.DialTimeout("tcp", net.JoinHostPort(ip.String(), fmt.Sprint(port)), 10*time.Second)
 	if err != nil {

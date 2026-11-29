@@ -112,7 +112,7 @@ func setup(t *testing.T) (*Runner, *memBlobs, Layer) {
 	bb, err := os.ReadFile("/bin/busybox")
 	must(t, err)
 	must(t, os.WriteFile(filepath.Join(base, "bin/busybox"), bb, 0o755))
-	for _, cmd := range []string{"sh", "echo", "cat", "sleep", "mkdir", "grep", "wget", "test", "wc", "tr"} {
+	for _, cmd := range []string{"sh", "echo", "cat", "sleep", "mkdir", "grep", "wget", "test", "wc", "tr", "cp", "base64"} {
 		must(t, os.Symlink("busybox", filepath.Join(base, "bin", cmd)))
 	}
 	for _, d := range []string{"tmp", "etc", "www", "data"} {

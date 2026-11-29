@@ -171,3 +171,14 @@ func TestOnlyVersion1(t *testing.T) {
 		}
 	}
 }
+
+func TestStepSecrets(t *testing.T) {
+	d, problems := Parse([]byte("version: 1\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps:\n  seed:\n    run: bin/seed\n    secrets: [seed-key, npm.token]\n"))
+	if problems != nil || strings.Join(d.Steps["seed"].Secrets, ",") != "seed-key,npm.token" {
+		t.Fatalf("%v %+v", problems, d)
+	}
+	_, problems = Parse([]byte("version: 1\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps:\n  seed:\n    run: bin/seed\n    secrets: [Bad/Name, a, a]\n"))
+	if len(problems) != 2 || problems[0].Path != "steps.seed.secrets[0]" || !strings.Contains(problems[1].Message, "twice") {
+		t.Errorf("problems: %+v", problems)
+	}
+}

@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/benjaminwood/bree-builder/internal/egress"
+	"github.com/benjaminwood/bree-builder/internal/registryauth"
 	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/source"
 	"github.com/benjaminwood/bree-builder/internal/spec"
@@ -65,6 +67,38 @@ type ToolCaches interface {
 
 // A tool cache is an initial layer and at most this many increments on it.
 const maxToolCacheIncrements = 3
+
+// Secrets are what a build's steps may use (ADR 0025).
+type Secrets struct {
+	// Versions are the secrets steps may mount, for their keys.
+	Versions map[string]int `json:"versions"`
+	// Mounts are the values this build receives.
+	Mounts []VersionedSecret `json:"mounts"`
+	// Credentials are added at egress.
+	Credentials []egress.Credential `json:"credentials"`
+	// Registries are what service images are pulled with.
+	Registries []registryauth.Source `json:"registries"`
+}
+
+// VersionedSecret is a secret's value at a version.
+type VersionedSecret struct {
+	Name    string `json:"name"`
+	Version int    `json:"version"`
+	Value   []byte `json:"value"`
+}
+
+// SecretRefused is a step needing a secret this build doesn't receive.
+type SecretRefused struct {
+	Step, Secret, Build string
+	Unknown             bool
+}
+
+func (e *SecretRefused) Error() string {
+	if e.Unknown {
+		return fmt.Sprintf("step %s needs secret %s, which the organization doesn't have, or hasn't granted for steps to mount in this repository's builds", e.Step, e.Secret)
+	}
+	return fmt.Sprintf("step %s needs secret %s, which only builds of the default branch receive; an owner can approve it for this build with: bree builds approve %s --secret %s", e.Step, e.Secret, e.Build, e.Secret)
+}
 
 // Executor runs a step.
 type Executor interface {
@@ -155,6 +189,10 @@ type Build struct {
 	ToolCacheTTL time.Duration
 	// Egress is the hosts steps may reach.
 	Egress []string
+	// Secrets are what the core released to this build (ADR 0025).
+	Secrets Secrets
+	// ID is the core's build, for messages that name it.
+	ID string
 	// Flights is shared by the builder's builds.
 	Flights *Flights
 	// Environment names what's being built, for explanations and logs;
@@ -381,6 +419,19 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		"rules": Rules, "run": s.Run, "env": env, "cwd": Workdir, "exclude": req.Exclude, "offline": req.Offline,
 		"base": base.Ref, "layers": parentLayers, "inputs": keyedFiles(keyed), "services": svcKeys,
 	}
+	// A secret's name and version, never its value, are in the key.
+	var secretVersions []string
+	for _, n := range s.Secrets {
+		v, ok := b.Secrets.Versions[n]
+		if !ok {
+			return nil, &SecretRefused{Step: name, Secret: n, Unknown: true}
+		}
+		secretVersions = append(secretVersions, fmt.Sprintf("%s@%d", n, v))
+	}
+	if len(secretVersions) > 0 {
+		sort.Strings(secretVersions)
+		parts["secrets"] = secretVersions
+	}
 	key := Key(parts)
 	d := &Done{Key: key, Inputs: inputs, Ancestors: ancestors}
 
@@ -454,6 +505,18 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		}
 	}
 
+	for _, n := range s.Secrets {
+		v, ok := b.mounted(n)
+		if !ok {
+			b.emit(Event{Step: name, Kind: "failed", Key: key, Error: "its secret " + n + " isn't released to this build"})
+			return nil, &SecretRefused{Step: name, Secret: n, Build: b.ID}
+		}
+		req.Secrets = append(req.Secrets, step.Secret{Name: n, Value: v})
+	}
+	if !req.Offline {
+		req.Credentials = b.Secrets.Credentials
+	}
+
 	cache, err := b.toolCache(ctx, s.ToolCache)
 	if err != nil {
 		return nil, fmt.Errorf("step %s: tool cache %s: %w", name, s.ToolCache, err)
@@ -494,6 +557,9 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		}
 		break
 	}
+	if len(secretVersions) > 0 {
+		b.emit(Event{Step: name, Kind: "audit", Action: "build.secrets_mounted", Data: map[string]any{"step": name, "key": key, "secrets": secretVersions}})
+	}
 	if len(res.Egress) > 0 {
 		b.emit(Event{Step: name, Kind: "audit", Action: "build.step_egress", Data: map[string]any{"step": name, "key": key, "connections": res.Egress}})
 	}
@@ -518,6 +584,17 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 	b.Explanations.Record(b.Org, b.Environment, name, parts)
 	b.emit(Event{Step: name, Kind: "done", Key: key, Seconds: time.Since(started).Seconds(), Waited: waited.Seconds(), Attempts: tries})
 	return d, nil
+}
+
+// mounted is the value of a secret this build receives, at the version its
+// key names.
+func (b *Build) mounted(name string) ([]byte, bool) {
+	for _, m := range b.Secrets.Mounts {
+		if m.Name == name && m.Version == b.Secrets.Versions[name] {
+			return m.Value, true
+		}
+	}
+	return nil, false
 }
 
 // toolCache returns the named cache unless it's missing or expired.

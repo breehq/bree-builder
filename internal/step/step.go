@@ -104,6 +104,10 @@ type Request struct {
 	// Egress is the hosts the step may reach on ports 80 and 443. Empty
 	// allows none.
 	Egress []string `json:"egress,omitempty"`
+	// Secrets are mounted in the step's container (ADR 0025).
+	Secrets []Secret `json:"secrets,omitempty"`
+	// Credentials are added to the step's HTTPS requests to their hosts.
+	Credentials []egress.Credential `json:"credentials,omitempty"`
 }
 
 // Result is how a step ended and what it left.
@@ -144,6 +148,7 @@ type run struct {
 	req      Request
 	dir      string
 	log      io.Writer
+	mask     *masker
 	releases []func()
 	mounts   []string
 }
@@ -158,7 +163,9 @@ func (r *Runner) Run(ctx context.Context, req Request, log io.Writer) (res Resul
 	if err := os.RemoveAll(dir); err != nil {
 		return Result{}, err
 	}
-	x := &run{r: r, req: req, dir: dir, log: &lockedWriter{w: log}}
+	x := &run{r: r, req: req, dir: dir}
+	x.mask = &masker{w: log, needles: x.needles()}
+	x.log = &lockedWriter{w: x.mask}
 	defer x.cleanup()
 	res, err = x.run(ctx)
 	res.Duration = time.Since(started)
@@ -294,19 +301,40 @@ func (x *run) run(ctx context.Context) (Result, error) {
 	}
 	defer n.Close()
 	x.netns = n.Path
-	if x.r.Proxy != nil && !req.Offline {
-		x.session = &egress.Session{Org: req.Org, Step: req.ID, Policy: req.Egress, Log: func(line string) { fmt.Fprintln(x.log, line) }}
-		x.r.Proxy.Register(n.Addr, x.session)
-		defer x.r.Proxy.Unregister(n.Addr)
-	}
-
 	mounts := []specs.Mount{}
 	if x.r.Resolv != "" {
 		mounts = append(mounts, specs.Mount{Destination: "/etc/resolv.conf", Type: "bind", Source: x.r.Resolv, Options: []string{"rbind", "ro"}})
 	}
+	// The step's own mounts: image services get neither its secrets nor its CA.
+	stepMounts := append([]specs.Mount{}, mounts...)
+	env := req.Env
+	if x.r.Proxy != nil && !req.Offline {
+		x.session = &egress.Session{Org: req.Org, Step: req.ID, Policy: req.Egress, Credentials: req.Credentials, Log: func(line string) { fmt.Fprintln(x.log, line) }}
+		if len(req.Credentials) > 0 {
+			if x.session.CA, err = egress.NewCA(req.ID); err != nil {
+				return Result{}, fmt.Errorf("the step's egress CA: %w", err)
+			}
+			m, caEnv, err := x.trustCA(rootfs, x.session.CA)
+			if err != nil {
+				return Result{}, fmt.Errorf("the step's egress CA: %w", err)
+			}
+			stepMounts = append(stepMounts, *m)
+			env = withEnv(env, caEnv...)
+		}
+		x.r.Proxy.Register(n.Addr, x.session)
+		defer x.r.Proxy.Unregister(n.Addr)
+	}
+	secrets, err := x.mountSecrets()
+	if err != nil {
+		return Result{}, err
+	}
+	if secrets != nil {
+		stepMounts = append(stepMounts, *secrets)
+		x.logf("secrets in %s: %s", SecretsDir, secretNames(req.Secrets))
+	}
 	stepC, err := x.r.Runtime.Start(ctx, sandbox.Config{
 		ID: req.ID, Rootfs: rootfs, Hostname: "bree", NetNS: n.Path, InitBinary: x.r.Init,
-		Env: req.Env, Cwd: req.Cwd, Mounts: mounts,
+		Env: env, Cwd: req.Cwd, Mounts: stepMounts,
 		CPUMillicores: req.CPUMillicores, MemoryBytes: req.MemoryBytes, Pids: 32768,
 	}, nil, nil)
 	if err != nil {
@@ -354,7 +382,7 @@ func (x *run) run(ctx context.Context) (Result, error) {
 			continue
 		}
 		x.logf("starting %s", svc.Name)
-		p, err := stepC.Exec(sandbox.Process{Args: []string{"/bin/sh", "-c", svc.Run}, Env: req.Env, Cwd: req.Cwd}, prefixed(x.log, svc.Name), prefixed(x.log, svc.Name))
+		p, err := stepC.Exec(sandbox.Process{Args: []string{"/bin/sh", "-c", svc.Run}, Env: env, Cwd: req.Cwd}, prefixed(x.log, svc.Name), prefixed(x.log, svc.Name))
 		if err != nil {
 			return Result{}, fmt.Errorf("starting %s: %w", svc.Name, err)
 		}
@@ -365,7 +393,9 @@ func (x *run) run(ctx context.Context) (Result, error) {
 	}
 
 	x.logf("running")
-	exit, err := stepC.Run(ctx, sandbox.Process{Args: []string{"/bin/sh", "-e", "-c", req.Run}, Env: req.Env, Cwd: req.Cwd}, prefixed(x.log, "step"), prefixed(x.log, "step"))
+	out := prefixed(x.log, "step")
+	exit, err := stepC.Run(ctx, sandbox.Process{Args: []string{"/bin/sh", "-e", "-c", req.Run}, Env: env, Cwd: req.Cwd}, out, out)
+	out.flush()
 	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return Result{}, err
 	}
@@ -379,6 +409,9 @@ func (x *run) run(ctx context.Context) (Result, error) {
 	}
 	if exit != 0 {
 		return Result{Exit: exit}, nil
+	}
+	if name := x.mask.printed(); name != "" {
+		return Result{}, fmt.Errorf("%w: it printed %s (masked in its log), so its result isn't kept", ErrLeak, name)
 	}
 
 	res := Result{Exit: 0, Data: map[string]*Layer{}}
@@ -502,6 +535,11 @@ func (x *run) captureAt(ctx context.Context, name, upper string, exclude []strin
 	if c.Empty {
 		return nil, nil
 	}
+	if secret, err := scanLayer(path, x.scanned()); err != nil {
+		return nil, fmt.Errorf("checking %s for secrets: %w", name, err)
+	} else if secret != "" {
+		return nil, fmt.Errorf("%w: %s holds %s, so the step's result isn't kept", ErrLeak, layerName(name), secret)
+	}
 	l := &Layer{DiffID: c.DiffID, Digest: c.Digest, Size: c.Size, Content: c.ContentID}
 	if err := x.r.Blobs.Push(ctx, x.req.Org, *l, path); err != nil {
 		return nil, fmt.Errorf("pushing layer: %w", err)
@@ -527,6 +565,21 @@ func (x *run) captureAt(ctx context.Context, name, upper string, exclude []strin
 	}
 	x.logf("captured %s: %s (%d bytes, %d entries)", name, c.DiffID, c.Size, c.Entries)
 	return l, nil
+}
+
+func layerName(name string) string {
+	if d, ok := strings.CutPrefix(name, "data-"); ok {
+		return d + "'s data"
+	}
+	return "its layer"
+}
+
+func secretNames(secrets []Secret) string {
+	names := make([]string, len(secrets))
+	for i, s := range secrets {
+		names[i] = s.Name
+	}
+	return strings.Join(names, ", ")
 }
 
 // removeExcluded deletes what Capture left out, so the directory matches its
@@ -575,8 +628,18 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 }
 
 // prefixed writes each line to w prefixed with [name].
-func prefixed(w io.Writer, name string) io.Writer {
+func prefixed(w io.Writer, name string) *prefixWriter {
 	return &prefixWriter{w: w, prefix: "[" + name + "] "}
+}
+
+// flush writes a last line that has no newline.
+func (p *prefixWriter) flush() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.partial) > 0 {
+		_, _ = p.w.Write(append(append([]byte(p.prefix), p.partial...), '\n'))
+		p.partial = nil
+	}
 }
 
 type prefixWriter struct {

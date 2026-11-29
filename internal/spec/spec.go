@@ -29,6 +29,9 @@ type Definition struct {
 	Workspace Workspace          `yaml:"workspace"`
 }
 
+// secretName is how the core names an organization's secrets.
+var secretName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
 type Step struct {
 	Run     string            `yaml:"run"`
 	Needs   []string          `yaml:"needs"`
@@ -46,6 +49,8 @@ type Step struct {
 	Cache *Cache `yaml:"cache"`
 	// Resources sizes the executor the step runs on.
 	Resources *Resources `yaml:"resources"`
+	// Secrets are mounted at /run/secrets/<name> for this step alone (ADR 0025).
+	Secrets []string `yaml:"secrets"`
 }
 
 // Cache is `false`, never using a recorded result, or `{ttl: 7d}`, using
@@ -281,6 +286,16 @@ func (d *Definition) Validate() []Problem {
 			if ttl, err := ParseTTL(s.Cache.TTL); err != nil || ttl <= 0 {
 				add(p+".cache.ttl", "use a duration such as 12h or 7d")
 			}
+		}
+		seenSecret := map[string]bool{}
+		for i, name := range s.Secrets {
+			switch {
+			case !secretName.MatchString(name):
+				add(fmt.Sprintf("%s.secrets[%d]", p, i), "secret names use lowercase letters, digits, dots, dashes and underscores (up to 63)")
+			case seenSecret[name]:
+				add(fmt.Sprintf("%s.secrets[%d]", p, i), "%s is listed twice", name)
+			}
+			seenSecret[name] = true
 		}
 		if s.ToolCache != "" && !ValidName(s.ToolCache) {
 			add(p+".tool-cache", "tool cache names use lowercase letters, digits and dashes (up to 40)")

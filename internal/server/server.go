@@ -26,6 +26,7 @@ import (
 	"github.com/benjaminwood/bree-builder/internal/jobs"
 	"github.com/benjaminwood/bree-builder/internal/kube"
 	"github.com/benjaminwood/bree-builder/internal/quota"
+	"github.com/benjaminwood/bree-builder/internal/registryauth"
 	"github.com/benjaminwood/bree-builder/internal/results"
 	"github.com/benjaminwood/bree-builder/internal/source"
 	"github.com/benjaminwood/bree-builder/internal/spec"
@@ -161,6 +162,8 @@ type buildRequest struct {
 	// ExecutorIdleSeconds keeps the organization's executors that long after
 	// their last step; zero is the install's default.
 	ExecutorIdleSeconds int `json:"executor_idle_seconds"`
+	// Secrets are what the build may use; held in memory, never logged (ADR 0025).
+	Secrets build.Secrets `json:"secrets"`
 }
 
 // build runs one environment build and streams its events as NDJSON. The last
@@ -421,6 +424,7 @@ func fail(w http.ResponseWriter, code int, kind, message string) {
 // runEngine builds on executors: every step by key, then the environment's
 // image from their layers, and emits "built" (ADR 0023).
 func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, def *spec.Definition, ev sink) error {
+	ctx = registryauth.WithSources(ctx, req.Secrets.Registries)
 	e := s.cfg.Engine
 	if idler, ok := e.Executors.(interface {
 		SetIdle(org string, d time.Duration)
@@ -438,7 +442,7 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 	b := &build.Build{
 		Environment: req.Environment, Explanations: e.Explanations,
 		Org: org, Def: def, Entries: entries, Images: e.Images, Inputs: e.Inputs, Results: e.results(), Executors: e.Executors,
-		ToolCaches: e.Results, Trusted: req.Trusted, Egress: e.Egress,
+		ToolCaches: e.Results, Trusted: req.Trusted, Egress: e.Egress, Secrets: req.Secrets, ID: req.Build,
 		NoCache: req.NoCache, Rerun: setOf(req.Rerun), Flights: &s.flights,
 		Events: func(be build.Event) {
 			switch be.Kind {

@@ -40,7 +40,8 @@ func (c *Copier) Copy(ctx context.Context, org, src string) (pull string, cached
 	if platform == nil {
 		platform = &v1.Platform{OS: "linux", Architecture: runtime.GOARCH}
 	}
-	img, err := remote.Image(ref, append(registryauth.Options(ctx), remote.WithPlatform(*platform))...)
+	pullOpts, _ := registryauth.PullOptions(ctx, ref)
+	img, err := remote.Image(ref, append(pullOpts, remote.WithPlatform(*platform))...)
 	if err != nil {
 		return "", false, fmt.Errorf("pulling %s: %w", src, err)
 	}
