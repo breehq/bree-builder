@@ -50,7 +50,7 @@ func main() {
 	allow := flag.String("step-allow", "", "comma-separated CIDR:port exceptions to the private ranges steps can't reach")
 	flag.Parse()
 
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("org", *org)
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("org_id", *org)
 	net, err := netConfig(*egressPort, *publicPorts, *allow)
 	if err != nil {
 		log.Error("bad network flags", "error", err)
@@ -130,10 +130,14 @@ func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecu
 		return err
 	}
 	c.MaxAge = maxAge
-	c.Collect()
+	collect := func() {
+		st := c.Collect()
+		log.Info("layer cache", "layers", st.Layers, "bytes", st.Bytes, "budget", c.Budget, "evicted", st.Evicted, "freed", st.Freed)
+	}
+	collect()
 	go func() {
 		for range time.Tick(time.Hour) {
-			c.Collect()
+			collect()
 		}
 	}()
 	pool, err := stepnet.NewPool(filepath.Join(root, "netns"), cidr)

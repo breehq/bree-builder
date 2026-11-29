@@ -226,12 +226,15 @@ func (c *Cache) place(org, id, staged string, size int64) error {
 	return nil
 }
 
+// Stats is what the cache holds after a collection, and what it evicted.
+type Stats struct {
+	Layers, Evicted int
+	Bytes, Freed    int64
+}
+
 // Collect evicts unleased entries, least recently used first, until the
 // cache is within its budget.
-func (c *Cache) Collect() {
-	if c.Budget <= 0 && c.MaxAge <= 0 {
-		return
-	}
+func (c *Cache) Collect() Stats {
 	c.mu.Lock()
 	var total int64
 	var idle []*entry
@@ -253,6 +256,10 @@ func (c *Cache) Collect() {
 		delete(c.entries, e.org+"/"+e.diffID)
 		evict = append(evict, e)
 	}
+	st := Stats{Layers: len(c.entries), Bytes: total, Evicted: len(evict)}
+	for _, e := range evict {
+		st.Freed += e.size
+	}
 	c.mu.Unlock()
 	for _, e := range evict {
 		// Renamed first so a crash never leaves a half-deleted entry indexed.
@@ -261,6 +268,7 @@ func (c *Cache) Collect() {
 			_ = os.RemoveAll(trash)
 		}
 	}
+	return st
 }
 
 // Has reports whether the cache holds a layer.

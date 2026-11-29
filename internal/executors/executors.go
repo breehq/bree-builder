@@ -184,7 +184,7 @@ func (p *Pool) releaser(e *pod) func(error) {
 			}
 			p.mu.Unlock()
 			if lost != nil {
-				p.Log.Warn("executor lost; deleting it", "org", e.org, "pod", e.name, "error", err)
+				p.Log.Warn("executor lost; deleting it", "org_id", e.org, "pod", e.name, "error", err)
 				go func() { _ = p.delete(context.Background(), e.name) }()
 			}
 		})
@@ -274,7 +274,7 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 	if err := p.Kube.Do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", spec, nil); err != nil {
 		return fmt.Errorf("creating executor pod: %w", err)
 	}
-	p.Log.Info("executor created", "org", e.org, "pod", e.name)
+	p.Log.Info("executor created", "org_id", e.org, "pod", e.name)
 	deadline := time.Now().Add(3 * time.Minute)
 	for {
 		var got struct {
@@ -302,7 +302,7 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 				}
 				p.nodes[e.org] = got.Spec.NodeName
 				p.mu.Unlock()
-				p.Log.Info("executor ready", "org", e.org, "pod", e.name, "node", got.Spec.NodeName, "seconds", time.Since(created).Seconds())
+				p.Log.Info("executor ready", "org_id", e.org, "pod", e.name, "node", got.Spec.NodeName, "seconds", time.Since(created).Seconds())
 				return nil
 			}
 		}

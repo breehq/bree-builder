@@ -75,12 +75,14 @@ type Engine struct {
 	// Egress is the hosts steps may reach.
 	Egress []string
 	// Usage records which results builds use, for collection.
-	Usage     *gc.Usage
-	Executors build.Executors
-	Results   *results.Store
-	Images    *build.RegistryImages
-	Inputs    *build.SourceInputs
-	Assembler *build.Assembler
+	Usage *gc.Usage
+	// Explanations say why a step runs again.
+	Explanations *build.Explanations
+	Executors    build.Executors
+	Results      *results.Store
+	Images       *build.RegistryImages
+	Inputs       *build.SourceInputs
+	Assembler    *build.Assembler
 }
 
 type Server struct {
@@ -242,7 +244,7 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 // runBuild builds def, reporting to ev. It runs as a job: the request that
 // started it may be gone.
 func (s *Server) runBuild(ctx context.Context, org string, req buildRequest, def *spec.Definition, dir string, ev sink) {
-	log := slog.With("org", org, "environment", req.Environment, "build", req.Build, "tree", req.Tree)
+	log := slog.With("org_id", org, "environment", req.Environment, "build_id", req.Build, "tree", req.Tree)
 	log.Info("build started")
 	failed := func(err error) {
 		msg := err.Error()
@@ -286,7 +288,7 @@ func (s *Server) cancelBuild(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "not_found", "no running build "+r.PathValue("id"))
 		return
 	}
-	slog.Info("build cancelled", "org", r.PathValue("org"), "build", r.PathValue("id"))
+	slog.Info("build cancelled", "org_id", r.PathValue("org"), "build_id", r.PathValue("id"))
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -496,7 +498,7 @@ func (s *Server) fetchGit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	org := r.PathValue("org")
-	log := slog.With("org", org, "url", req.URL, "ref", req.Ref)
+	log := slog.With("org_id", org, "url", req.URL, "ref", req.Ref)
 	res, err := s.cfg.Git.Fetch(r.Context(), org, req.URL, req.Ref, req.Credential)
 	switch {
 	case errors.Is(err, gitsource.ErrNotFound):
@@ -538,7 +540,7 @@ func (s *Server) putArchive(w http.ResponseWriter, r *http.Request) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	slog.Info("archive stored", "org", org, "tree", tree)
+	slog.Info("archive stored", "org_id", org, "tree", tree)
 	reply(w, 200, map[string]any{"tree": tree, "environments": names, "digests": digests})
 }
 
@@ -589,7 +591,9 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 			ev.emit(map[string]any{"event": "log", "step": name, "line": "[bree] caches aren't supported on executors yet; the step runs without them"})
 		}
 	}
+	blog := slog.With("org_id", org, "environment", req.Environment, "build_id", req.Build, "tree", req.Tree)
 	b := &build.Build{
+		Environment: req.Environment, Explanations: e.Explanations,
 		Org: org, Def: def, Entries: entries, Images: e.Images, Inputs: e.Inputs, Results: e.results(), Executors: e.Executors,
 		ToolCaches: e.Results, Trusted: req.Trusted, Egress: e.Egress,
 		NoCache: req.NoCache, Rerun: setOf(req.Rerun), Flights: &s.flights,
@@ -598,16 +602,23 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 			case "started":
 				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "running"})
 			case "cached":
+				blog.Info("step finished", "step", be.Step, "key", be.Key, "status", "cached")
 				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "cached"})
+			case "why":
+				blog.Info("step runs", "step", be.Step, "why", be.Log)
+				ev.emit(map[string]any{"event": "log", "step": be.Step, "line": "[bree] runs because " + be.Log})
 			case "done":
+				blog.Info("step finished", "step", be.Step, "key", be.Key, "status", "ran", "seconds", be.Seconds, "waited_seconds", be.Waited, "attempts", be.Attempts)
 				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "done", "seconds": be.Seconds})
 			case "failed":
 				msg := be.Error
 				if msg == "" {
 					msg = fmt.Sprintf("exited %d", be.Exit)
 				}
+				blog.Info("step finished", "step", be.Step, "key", be.Key, "status", "failed", "error", msg)
 				ev.emit(map[string]any{"event": "step", "step": be.Step, "status": "failed", "error": msg})
 			case "log":
+				blog.Info("step output", "step", be.Step, "line", be.Log)
 				ev.emit(map[string]any{"event": "log", "step": be.Step, "line": be.Log})
 			case "audit":
 				ev.emit(map[string]any{"event": "audit", "step": be.Step, "action": be.Action, "data": be.Data})
@@ -723,6 +734,6 @@ func (s *Server) evictToolCache(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, "registry", err.Error())
 		return
 	}
-	slog.Info("tool cache evicted", "org", r.PathValue("org"), "tool_cache", name)
+	slog.Info("tool cache evicted", "org_id", r.PathValue("org"), "tool_cache", name)
 	w.WriteHeader(http.StatusNoContent)
 }

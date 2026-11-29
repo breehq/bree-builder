@@ -134,7 +134,10 @@ type Event struct {
 	Exit    int            `json:"exit,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Seconds float64        `json:"seconds,omitempty"`
-	Elapsed time.Duration  `json:"-"`
+	// Waited is the seconds spent getting an executor; Attempts how many it took.
+	Waited   float64       `json:"waited,omitempty"`
+	Attempts int           `json:"attempts,omitempty"`
+	Elapsed  time.Duration `json:"-"`
 }
 
 // Build is one evaluation of a definition against a source tree.
@@ -154,6 +157,10 @@ type Build struct {
 	Egress []string
 	// Flights is shared by the builder's builds.
 	Flights *Flights
+	// Environment names what's being built, for explanations and logs;
+	// Explanations says why a step runs again.
+	Environment  string
+	Explanations *Explanations
 	// NoCache reruns every step instead of using recorded results; Rerun
 	// reruns the steps named.
 	NoCache bool
@@ -370,10 +377,11 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		svcKeys = append(svcKeys, k)
 	}
 
-	key := Key(map[string]any{
+	parts := map[string]any{
 		"rules": Rules, "run": s.Run, "env": env, "cwd": Workdir, "exclude": req.Exclude, "offline": req.Offline,
 		"base": base.Ref, "layers": parentLayers, "inputs": keyedFiles(keyed), "services": svcKeys,
-	})
+	}
+	key := Key(parts)
 	d := &Done{Key: key, Inputs: inputs, Ancestors: ancestors}
 
 	maxAge := s.Cache.MaxAge()
@@ -392,6 +400,7 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 	cached := func(r *results.Result) *Done {
 		d.Base, d.Layer, d.Data, d.Cached = r.Base, r.Layer, r.Data, true
 		b.emit(Event{Step: name, Kind: "cached", Key: key})
+		b.Explanations.Record(b.Org, b.Environment, name, parts)
 		return d
 	}
 	if useRecorded {
@@ -428,6 +437,23 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		}
 	}
 
+	switch {
+	case b.NoCache:
+		b.emit(Event{Step: name, Kind: "why", Log: "the build was asked to use no recorded results"})
+	case b.Rerun[name]:
+		b.emit(Event{Step: name, Kind: "why", Log: "it was asked to run again"})
+	case maxAge < 0:
+		b.emit(Event{Step: name, Kind: "why", Log: "it's never cached (cache: false)"})
+	default:
+		why := b.Explanations.Why(b.Org, b.Environment, name, parts)
+		if why == "" && b.Explanations != nil {
+			why = "its key is unchanged, but its result expired or was collected"
+		}
+		if why != "" {
+			b.emit(Event{Step: name, Kind: "why", Log: why})
+		}
+	}
+
 	cache, err := b.toolCache(ctx, s.ToolCache)
 	if err != nil {
 		return nil, fmt.Errorf("step %s: tool cache %s: %w", name, s.ToolCache, err)
@@ -443,8 +469,13 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 	}
 
 	var res step.Result
+	var waited time.Duration
+	tries := 0
 	for attempt := 1; ; attempt++ {
+		tries = attempt
+		asked := time.Now()
 		exec, release, err := b.Executors.Acquire(ctx, b.Org, size)
+		waited += time.Since(asked)
 		if err != nil {
 			return nil, fmt.Errorf("step %s: no executor: %w", name, err)
 		}
@@ -484,7 +515,8 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 		}
 		b.emit(Event{Step: name, Kind: "audit", Action: "build.tool_cache_written", Data: map[string]any{"step": name, "tool_cache": s.ToolCache, "layers": len(next.Layers)}})
 	}
-	b.emit(Event{Step: name, Kind: "done", Key: key, Seconds: time.Since(started).Seconds()})
+	b.Explanations.Record(b.Org, b.Environment, name, parts)
+	b.emit(Event{Step: name, Kind: "done", Key: key, Seconds: time.Since(started).Seconds(), Waited: waited.Seconds(), Attempts: tries})
 	return d, nil
 }
 

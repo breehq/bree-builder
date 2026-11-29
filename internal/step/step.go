@@ -206,7 +206,7 @@ func (x *run) lowers(ctx context.Context, layers []Layer) ([]string, error) {
 			defer mu.Unlock()
 			if err != nil {
 				if first == nil {
-					first = err
+					first = fmt.Errorf("%w (blob %s, %d bytes)", err, l.Digest, l.Size)
 				}
 				return
 			}

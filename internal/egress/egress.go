@@ -105,6 +105,7 @@ func (s *Session) Summaries() []Summary {
 
 // Proxy serves steps' redirected connections.
 type Proxy struct {
+	// Log carries the organization; an executor serves one.
 	Log *slog.Logger
 	// Resolve looks a host up; it defaults to the system resolver.
 	Resolve func(ctx context.Context, host string) ([]net.IP, error)
@@ -164,7 +165,7 @@ func (p *Proxy) handle(c *net.TCPConn) {
 	}
 	dst, err := originalDst(c)
 	if err != nil {
-		p.Log.Warn("egress: no original destination", "org", s.Org, "step", s.Step, "error", err)
+		p.Log.Warn("egress: no original destination", "step", s.Step, "error", err)
 		return
 	}
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -173,7 +174,7 @@ func (p *Proxy) handle(c *net.TCPConn) {
 	port := dst.Port
 	refuse := func(reason string) {
 		s.record(Record{Host: orIP(host, dst.IP), Port: port, Decision: "denied", Reason: reason})
-		p.Log.Info("egress", "org", s.Org, "step", s.Step, "host", host, "port", port, "decision", "denied", "reason", reason)
+		p.Log.Info("egress", "step", s.Step, "host", host, "port", port, "decision", "denied", "reason", reason)
 		if s.Log != nil {
 			s.Log(fmt.Sprintf("[bree] egress denied: %s:%d (%s)", orIP(host, dst.IP), port, reason))
 		}
@@ -207,7 +208,7 @@ func (p *Proxy) handle(c *net.TCPConn) {
 	}
 	defer upstream.Close()
 	s.record(Record{Host: host, Port: port, Decision: "allowed"})
-	p.Log.Info("egress", "org", s.Org, "step", s.Step, "host", host, "port", port, "address", ip.String(), "decision", "allowed")
+	p.Log.Info("egress", "step", s.Step, "host", host, "port", port, "address", ip.String(), "decision", "allowed")
 	if _, err := upstream.Write(head); err != nil {
 		return
 	}

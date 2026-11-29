@@ -195,11 +195,11 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 		for _, org := range c.Usage.Orgs() {
 			st, err := c.Collect(ctx, org)
 			if err != nil {
-				c.Log.Warn("collecting", "org", org, "error", err)
+				c.Log.Warn("collecting", "org_id", org, "error", err)
 				continue
 			}
 			if st.Results+st.ToolCaches > 0 {
-				c.Log.Info("collected", "org", org, "results", st.Results, "tool_caches", st.ToolCaches)
+				c.Log.Info("collected", "org_id", org, "results", st.Results, "tool_caches", st.ToolCaches)
 			}
 		}
 		select {

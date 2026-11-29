@@ -130,7 +130,7 @@ func (s *Server) runStep(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	log := s.Log.With("org", req.Org, "step", req.ID)
+	log := s.Log.With("org_id", req.Org, "step", req.ID)
 	log.Info("step started", "layers", len(req.Layers), "services", len(req.Services))
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()

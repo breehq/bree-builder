@@ -121,13 +121,14 @@ func main() {
 		}}
 		go pool.Start(context.Background())
 		cfg.Engine = &server.Engine{
-			Usage:     usage,
-			Egress:    egressHosts,
-			Executors: pool,
-			Results:   steps,
-			Images:    &build.RegistryImages{Copier: copier, Steps: steps},
-			Inputs:    &build.SourceInputs{Sources: store, Blobs: steps, Dir: filepath.Join(work, "inputs")},
-			Assembler: &build.Assembler{Steps: steps, Push: *push, Pull: *pull, Insecure: *insecure},
+			Explanations: &build.Explanations{Dir: filepath.Join(*state, "explanations")},
+			Usage:        usage,
+			Egress:       egressHosts,
+			Executors:    pool,
+			Results:      steps,
+			Images:       &build.RegistryImages{Copier: copier, Steps: steps},
+			Inputs:       &build.SourceInputs{Sources: store, Blobs: steps, Dir: filepath.Join(work, "inputs")},
+			Assembler:    &build.Assembler{Steps: steps, Push: *push, Pull: *pull, Insecure: *insecure},
 		}
 	}
 
