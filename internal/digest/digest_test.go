@@ -7,7 +7,7 @@ import (
 	"github.com/benjaminwood/bree-builder/internal/source"
 )
 
-var def = []byte("version: 0\nbase: debian@sha256:" + strings.Repeat("b", 64) + "\n" +
+var def = []byte("version: 1\nbase: debian@sha256:" + strings.Repeat("b", 64) + "\n" +
 	"steps:\n  deps:\n    run: make deps\n    inputs: [Gemfile, \"config/*.yml\"]\n" +
 	"warm:\n  run: ./seed\n  inputs: [db]\n")
 

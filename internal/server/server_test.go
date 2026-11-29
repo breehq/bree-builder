@@ -73,8 +73,8 @@ func TestOnlyTheCoreMayCall(t *testing.T) {
 func TestValidateReportsProblemsPerEnvironment(t *testing.T) {
 	srv := setup(t)
 	body, _ := json.Marshal(map[string]any{"environments": map[string]string{
-		"web":     "version: 0\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x}}\n",
-		"Bad Env": "version: 0\nbase: debian\n",
+		"web":     "version: 1\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x}}\n",
+		"Bad Env": "version: 1\nbase: debian\n",
 	}})
 	code, out := call(t, srv, "core-token", "POST", "/v0/validate", string(body))
 	envs := out["environments"].([]any)
@@ -106,7 +106,7 @@ func archive(t *testing.T, files map[string]string) string {
 
 func TestAnArchiveIsStoredWithItsEnvironmentsDigests(t *testing.T) {
 	srv := setup(t)
-	def := "version: 0\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x, inputs: [deps]}}\n"
+	def := "version: 1\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x, inputs: [deps]}}\n"
 	files := map[string]string{".bree/environments/web.yml": def, "deps": "1", "app.rb": "a"}
 	code, first := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/sources/archive", archive(t, files))
 	if code != 200 || first["environments"].([]any)[0] != "web" {

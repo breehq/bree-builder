@@ -423,7 +423,8 @@ func (p *Pool) adopt(ctx context.Context) (int, error) {
 			ready = ready || (c.Type == "Ready" && c.Status == "True")
 		}
 		org := item.Metadata.Labels["bree.dev/org"]
-		if !ready || org == "" || item.Status.PodIP == "" {
+		labels := item.Metadata.Labels
+		if !ready || org == "" || labels["bree.dev/size"] == "" || labels["bree.dev/cache"] == "" || item.Status.PodIP == "" {
 			continue
 		}
 		var secret struct {
@@ -442,9 +443,6 @@ func (p *Pool) adopt(ctx context.Context) (int, error) {
 			p.pods = map[string]*pod{}
 		}
 		class := item.Metadata.Labels["bree.dev/size"]
-		if class == "" {
-			class = "default"
-		}
 		p.pods[item.Metadata.Name] = &pod{name: item.Metadata.Name, org: org, token: token, class: class,
 			claim: item.Metadata.Labels["bree.dev/cache"], addr: "http://" + item.Status.PodIP + ":8080", ready: true, lastUsed: time.Now()}
 		p.mu.Unlock()

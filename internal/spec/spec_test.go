@@ -10,7 +10,7 @@ const pinned = "debian:bookworm-slim@sha256:000000000000000000000000000000000000
 
 func TestAValidDefinition(t *testing.T) {
 	d, problems := Parse([]byte(`
-version: 0
+version: 1
 base: ` + pinned + `
 env: {LANG: C.UTF-8}
 steps:
@@ -55,13 +55,13 @@ workspace:
 
 func TestProblemsAreLocatedAndSpecific(t *testing.T) {
 	_, problems := Parse([]byte(`
-version: 0
+version: 1
 base: debian:bookworm-slim
 steps:
   a: {run: x, needs: [b]}
   b: {run: y, needs: [a]}
   Bad_Name: {run: z, inputs: [/etc/passwd, ../secrets]}
-  c: {needs: [missing], timeout: forever, caches: {x: relative}}
+  c: {needs: [missing], timeout: forever}
 services:
   db: {run: postgres, capabilities: [CHOWN]}
   both: {run: x, image: y, ready: z}
@@ -85,7 +85,6 @@ workspace:
 		"steps.c.run: required",
 		`steps.c.needs: no step named "missing"`,
 		"steps.c.timeout: use a duration such as 10m",
-		"steps.c.caches: caches are gone: give the step a tool-cache (version 1), which keeps what it installs between runs",
 		"services.db: say how to tell it's ready: ready (a command that exits 0) or port (accepting connections)",
 		"services.db.capabilities: only for image services; a run service has the workspace's capabilities",
 		"services.both: give either run (a command in the workspace) or image (a container beside it), not both",
@@ -104,14 +103,14 @@ workspace:
 }
 
 func TestUnknownFieldsAreRejected(t *testing.T) {
-	_, problems := Parse([]byte("version: 0\nbase: " + pinned + "\nsteps: {a: {run: x, filter: [y]}}\n"))
+	_, problems := Parse([]byte("version: 1\nbase: " + pinned + "\nsteps: {a: {run: x, filter: [y]}}\n"))
 	if len(problems) != 1 || !strings.Contains(problems[0].Message, "field filter not found") {
 		t.Fatalf("problems: %v", problems)
 	}
 }
 
 func TestRuntime(t *testing.T) {
-	d, problems := Parse([]byte(`version: 0
+	d, problems := Parse([]byte(`version: 1
 base: debian@sha256:` + strings.Repeat("a", 64) + `
 steps:
   pg: {run: apt-get install postgresql}
@@ -147,10 +146,6 @@ func TestStepCache(t *testing.T) {
 	if _, ps := Parse([]byte(base + "  a: {run: x, cache: {ttl: soon}}\n")); len(ps) == 0 {
 		t.Error("a bad ttl was accepted")
 	}
-	v0 := strings.Replace(base, "version: 1", "version: 0", 1)
-	if _, ps := Parse([]byte(v0 + "  a: {run: x, cache: false}\n")); len(ps) == 0 {
-		t.Error("cache was accepted in version 0")
-	}
 }
 
 func TestStepResources(t *testing.T) {
@@ -165,5 +160,14 @@ func TestStepResources(t *testing.T) {
 	}
 	if _, ps := Parse([]byte(base + "  big: {run: x, resources: {memory: 8GB}}\n")); len(ps) == 0 {
 		t.Error("a bad memory size was accepted")
+	}
+}
+
+func TestOnlyVersion1(t *testing.T) {
+	for _, v := range []string{"", "version: 0\n", "version: 2\n"} {
+		_, ps := Parse([]byte(v + "base: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x}}\n"))
+		if len(ps) != 1 || ps[0].String() != "version: give version: 1" {
+			t.Errorf("%q: %v", v, ps)
+		}
 	}
 }

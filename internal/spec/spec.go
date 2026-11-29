@@ -30,23 +30,21 @@ type Definition struct {
 }
 
 type Step struct {
-	Run    string            `yaml:"run"`
-	Needs  []string          `yaml:"needs"`
-	Inputs Inputs            `yaml:"inputs"`
-	Env    map[string]string `yaml:"env"`
-	// Caches is refused, with what replaces it.
-	Caches  map[string]string `yaml:"caches"`
+	Run     string            `yaml:"run"`
+	Needs   []string          `yaml:"needs"`
+	Inputs  Inputs            `yaml:"inputs"`
+	Env     map[string]string `yaml:"env"`
 	Network *bool             `yaml:"network"`
 	Timeout string            `yaml:"timeout"`
-	// Services run beside the step (version 1).
+	// Services run beside the step.
 	Services []string `yaml:"services"`
 	Outputs  *Outputs `yaml:"outputs"`
 	// ToolCache names an incremental cache: a step that reruns starts from
-	// what it left last time (version 1).
+	// what it left last time.
 	ToolCache string `yaml:"tool-cache"`
-	// Cache bounds how long the step's results are used (version 1).
+	// Cache bounds how long the step's results are used.
 	Cache *Cache `yaml:"cache"`
-	// Resources sizes the executor the step runs on (version 1).
+	// Resources sizes the executor the step runs on.
 	Resources *Resources `yaml:"resources"`
 }
 
@@ -103,7 +101,7 @@ func ParseTTL(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
-// Outputs says what a step's layer leaves out (version 1).
+// Outputs says what a step's layer leaves out.
 type Outputs struct {
 	Exclude []string `yaml:"exclude"`
 }
@@ -155,15 +153,6 @@ func (in Inputs) Keyed() []string {
 	return out
 }
 
-func (in Inputs) structured() bool {
-	for _, i := range in {
-		if i.Key != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // Service is a long-running process of the workspace: a command run in it
 // (`run`), or a container from its own image beside it (`image`, ADR 0021).
 type Service struct {
@@ -176,7 +165,7 @@ type Service struct {
 	Ready        string            `yaml:"ready"`
 	Port         int               `yaml:"port"`
 	// Data is an image service's data directory, kept by steps that run it
-	// (version 1).
+	//.
 	Data string `yaml:"data"`
 }
 
@@ -250,13 +239,8 @@ func (d *Definition) Validate() []Problem {
 		ps = append(ps, Problem{Path: path, Message: fmt.Sprintf(format, args...)})
 	}
 
-	if d.Version != 0 && d.Version != 1 {
-		add("version", "unsupported version %d; this builder reads versions 0 and 1", d.Version)
-	}
-	v1 := func(p string, used bool, what string) {
-		if used && d.Version < 1 {
-			add(p, "%s needs version: 1", what)
-		}
+	if d.Version != 1 {
+		add("version", "give version: 1")
 	}
 	switch {
 	case d.Base == "":
@@ -285,12 +269,6 @@ func (d *Definition) Validate() []Problem {
 			}
 		}
 		checkInputs(s.Inputs, p+".inputs", add)
-		v1(p+".inputs", s.Inputs.structured(), "an input with key")
-		v1(p+".services", len(s.Services) > 0, "running services in a step")
-		v1(p+".outputs", s.Outputs != nil, "outputs")
-		v1(p+".tool-cache", s.ToolCache != "", "tool-cache")
-		v1(p+".cache", s.Cache != nil, "cache")
-		v1(p+".resources", s.Resources != nil, "resources on a step")
 		if r := s.Resources; r != nil {
 			if r.CPU < 0 || r.CPU > 64 {
 				add(p+".resources.cpu", "use a number of cores between 0 and 64")
@@ -320,9 +298,6 @@ func (d *Definition) Validate() []Problem {
 			}
 		}
 		checkEnv(s.Env, p+".env", add)
-		if len(s.Caches) > 0 {
-			add(p+".caches", "caches are gone: give the step a tool-cache (version 1), which keeps what it installs between runs")
-		}
 		if s.Timeout != "" {
 			if t, err := time.ParseDuration(s.Timeout); err != nil || t <= 0 {
 				add(p+".timeout", "use a duration such as 10m")
@@ -370,7 +345,6 @@ func (d *Definition) Validate() []Problem {
 			}
 		}
 		checkEnv(s.Env, p+".env", add)
-		v1(p+".data", s.Data != "", "data")
 		if s.Data != "" {
 			if !image {
 				add(p+".data", "only image services keep data; a run service's files are the step's")
