@@ -71,10 +71,16 @@ type Executor interface {
 	Run(ctx context.Context, req step.Request, log func(string)) (step.Result, error)
 }
 
-// Executors lease executors for an organization. release takes how the
-// lease ended: an *ExecutorLost retires the executor.
+// Size is what a step needs of its executor; zero is the install's default.
+type Size struct {
+	CPUMillicores int64
+	MemoryBytes   int64
+}
+
+// Executors lease executors of a size for an organization. release takes
+// how the lease ended: an *ExecutorLost retires the executor.
 type Executors interface {
-	Acquire(ctx context.Context, org string) (Executor, func(error), error)
+	Acquire(ctx context.Context, org string, size Size) (Executor, func(error), error)
 }
 
 // ExecutorLost is a step that didn't finish because its executor went away:
@@ -342,6 +348,11 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 	if s.Outputs != nil {
 		req.Exclude = s.Outputs.Exclude
 	}
+	var size Size
+	if r := s.Resources; r != nil {
+		size = Size{CPUMillicores: r.Millicores(), MemoryBytes: r.Bytes()}
+		req.CPUMillicores, req.MemoryBytes = size.CPUMillicores, size.MemoryBytes
+	}
 	req.Offline = s.Network != nil && !*s.Network
 	req.Egress = b.Egress
 	if s.Timeout != "" {
@@ -433,7 +444,7 @@ func (b *Build) step(ctx context.Context, name string, base Image, ancestors []s
 
 	var res step.Result
 	for attempt := 1; ; attempt++ {
-		exec, release, err := b.Executors.Acquire(ctx, b.Org)
+		exec, release, err := b.Executors.Acquire(ctx, b.Org, size)
 		if err != nil {
 			return nil, fmt.Errorf("step %s: no executor: %w", name, err)
 		}

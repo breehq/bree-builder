@@ -1,11 +1,5 @@
 package spec
 
-import (
-	"math"
-	"strconv"
-	"strings"
-)
-
 // Runtime is what the core needs to run a built environment: its services,
 // its warm stage and its workspace's resources. The core never parses a
 // definition itself.
@@ -61,15 +55,7 @@ func (d *Definition) Runtime(images map[string]string) Runtime {
 		}
 	}
 	r := d.Workspace.Resources
-	rt.Workspace.CPUMillicores = int64(math.Round(r.CPU * 1000))
-	if m := r.Memory; m != "" {
-		n, _ := strconv.ParseInt(m[:len(m)-2], 10, 64)
-		if strings.HasSuffix(m, "Gi") {
-			n <<= 30
-		} else {
-			n <<= 20
-		}
-		rt.Workspace.MemoryBytes = n
-	}
+	rt.Workspace.CPUMillicores = r.Millicores()
+	rt.Workspace.MemoryBytes = r.Bytes()
 	return rt
 }

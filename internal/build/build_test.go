@@ -80,7 +80,7 @@ type fakeExec struct {
 	reqs    map[string]step.Request
 }
 
-func (e *fakeExec) Acquire(context.Context, string) (Executor, func(error), error) {
+func (e *fakeExec) Acquire(context.Context, string, Size) (Executor, func(error), error) {
 	return e, func(error) {}, nil
 }
 
@@ -388,7 +388,7 @@ type flaky struct {
 	slow    chan struct{}
 }
 
-func (f *flaky) Acquire(context.Context, string) (Executor, func(error), error) {
+func (f *flaky) Acquire(context.Context, string, Size) (Executor, func(error), error) {
 	return f, func(error) {}, nil
 }
 

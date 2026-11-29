@@ -100,14 +100,25 @@ func (p *Pool) checkPolicy(ctx context.Context) error {
 
 type pod struct {
 	name, org, token, addr string
-	inUse                  int
-	ready                  bool
-	lastUsed               time.Time
+	// class names the size the executor was made for.
+	class    string
+	inUse    int
+	ready    bool
+	lastUsed time.Time
 }
 
 // Acquire returns an executor of org with a free slot, creating one if none
 // is free and the organization has room for another.
-func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(error), error) {
+// classOf names a size, for labels and cache directories.
+func classOf(s build.Size) string {
+	if s.CPUMillicores == 0 && s.MemoryBytes == 0 {
+		return "default"
+	}
+	return fmt.Sprintf("c%dm-%dmi", s.CPUMillicores, s.MemoryBytes>>20)
+}
+
+func (p *Pool) Acquire(ctx context.Context, org string, size build.Size) (build.Executor, func(error), error) {
+	class := classOf(size)
 	p.Start(ctx)
 	if p.Cfg.Tier != Privileged {
 		return nil, nil, fmt.Errorf("isolation tier %q isn't built yet", p.Cfg.Tier)
@@ -123,7 +134,7 @@ func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(er
 		var pending *pod
 		count := 0
 		for _, e := range p.pods {
-			if e.org != org {
+			if e.org != org || e.class != class {
 				continue
 			}
 			count++
@@ -138,11 +149,11 @@ func (p *Pool) Acquire(ctx context.Context, org string) (build.Executor, func(er
 			}
 		}
 		if pending == nil && count < max(p.Cfg.MaxPerOrg, 1) {
-			e := &pod{org: org}
+			e := &pod{org: org, class: class}
 			e.name = "bree-exec-" + randHex(6)
 			p.pods[e.name] = e
 			p.mu.Unlock()
-			if err := p.create(ctx, e); err != nil {
+			if err := p.create(ctx, e, size); err != nil {
 				p.mu.Lock()
 				delete(p.pods, e.name)
 				p.mu.Unlock()
@@ -180,10 +191,10 @@ func (p *Pool) releaser(e *pod) func(error) {
 	}
 }
 
-func (p *Pool) create(ctx context.Context, e *pod) error {
+func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 	e.token = randHex(32)
 	ns := p.Cfg.Namespace
-	labels := map[string]string{"app": "bree-executor", "bree.dev/org": e.org}
+	labels := map[string]string{"app": "bree-executor", "bree.dev/org": e.org, "bree.dev/size": e.class}
 	secret := map[string]any{
 		"apiVersion": "v1", "kind": "Secret",
 		"metadata":   map[string]any{"name": e.name, "labels": labels},
@@ -198,19 +209,25 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 		"--root=/var/lib/bree-executor",
 	}, p.Cfg.Args...)
 	resources := map[string]any{}
-	if p.Cfg.CPU != "" || p.Cfg.Memory != "" {
-		req := map[string]string{}
-		if p.Cfg.CPU != "" {
-			req["cpu"] = p.Cfg.CPU
-		}
-		if p.Cfg.Memory != "" {
-			req["memory"] = p.Cfg.Memory
-		}
+	req := map[string]string{}
+	if p.Cfg.CPU != "" {
+		req["cpu"] = p.Cfg.CPU
+	}
+	if p.Cfg.Memory != "" {
+		req["memory"] = p.Cfg.Memory
+	}
+	if size.CPUMillicores > 0 {
+		req["cpu"] = fmt.Sprintf("%dm", size.CPUMillicores)
+	}
+	if size.MemoryBytes > 0 {
+		req["memory"] = fmt.Sprint(size.MemoryBytes)
+	}
+	if len(req) > 0 {
 		resources["requests"] = req
 	}
 	volumes := []any{
 		map[string]any{"name": "token", "secret": map[string]any{"secretName": e.name}},
-		map[string]any{"name": "state", "hostPath": map[string]any{"path": strings.TrimRight(p.Cfg.StateDir, "/") + "/" + e.org, "type": "DirectoryOrCreate"}},
+		map[string]any{"name": "state", "hostPath": map[string]any{"path": strings.TrimRight(p.Cfg.StateDir, "/") + "/" + e.org + "/" + e.class, "type": "DirectoryOrCreate"}},
 	}
 	mounts := []any{
 		map[string]any{"name": "token", "mountPath": "/etc/bree-executor", "readOnly": true},
@@ -234,10 +251,10 @@ func (p *Pool) create(ctx context.Context, e *pod) error {
 			"restartPolicy":                 "Never",
 			"imagePullSecrets":              pullSecrets,
 			"terminationGracePeriodSeconds": 30,
-			// One per organization per node: executors on a node share its cache directory.
+			// One per organization and size per node: they share its cache directory.
 			"affinity": map[string]any{"nodeAffinity": p.cacheAffinity(e.org), "podAntiAffinity": map[string]any{
 				"requiredDuringSchedulingIgnoredDuringExecution": []any{map[string]any{
-					"labelSelector": map[string]any{"matchLabels": map[string]string{"app": "bree-executor", "bree.dev/org": e.org}},
+					"labelSelector": map[string]any{"matchLabels": map[string]string{"app": "bree-executor", "bree.dev/org": e.org, "bree.dev/size": e.class}},
 					"topologyKey":   "kubernetes.io/hostname",
 				}},
 			}},
@@ -391,7 +408,11 @@ func (p *Pool) adopt(ctx context.Context) (int, error) {
 		if p.pods == nil {
 			p.pods = map[string]*pod{}
 		}
-		p.pods[item.Metadata.Name] = &pod{name: item.Metadata.Name, org: org, token: token,
+		class := item.Metadata.Labels["bree.dev/size"]
+		if class == "" {
+			class = "default"
+		}
+		p.pods[item.Metadata.Name] = &pod{name: item.Metadata.Name, org: org, token: token, class: class,
 			addr: "http://" + item.Status.PodIP + ":8080", ready: true, lastUsed: time.Now()}
 		if p.nodes == nil {
 			p.nodes = map[string]string{}

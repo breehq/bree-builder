@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +45,8 @@ type Step struct {
 	ToolCache string `yaml:"tool-cache"`
 	// Cache bounds how long the step's results are used (version 1).
 	Cache *Cache `yaml:"cache"`
+	// Resources sizes the executor the step runs on (version 1).
+	Resources *Resources `yaml:"resources"`
 }
 
 // Cache is `false`, never using a recorded result, or `{ttl: 7d}`, using
@@ -285,6 +289,15 @@ func (d *Definition) Validate() []Problem {
 		v1(p+".outputs", s.Outputs != nil, "outputs")
 		v1(p+".tool-cache", s.ToolCache != "", "tool-cache")
 		v1(p+".cache", s.Cache != nil, "cache")
+		v1(p+".resources", s.Resources != nil, "resources on a step")
+		if r := s.Resources; r != nil {
+			if r.CPU < 0 || r.CPU > 64 {
+				add(p+".resources.cpu", "use a number of cores between 0 and 64")
+			}
+			if r.Memory != "" && !memRe.MatchString(r.Memory) {
+				add(p+".resources.memory", "use Mi or Gi, such as 8Gi")
+			}
+		}
 		if s.Cache != nil && !s.Cache.Disabled {
 			if ttl, err := ParseTTL(s.Cache.TTL); err != nil || ttl <= 0 {
 				add(p+".cache.ttl", "use a duration such as 12h or 7d")
@@ -480,4 +493,20 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// Millicores is the CPU in thousandths of a core.
+func (r Resources) Millicores() int64 { return int64(math.Round(r.CPU * 1000)) }
+
+// Bytes is the memory in bytes, or 0 when unset.
+func (r Resources) Bytes() int64 {
+	m := r.Memory
+	if m == "" {
+		return 0
+	}
+	n, _ := strconv.ParseInt(m[:len(m)-2], 10, 64)
+	if strings.HasSuffix(m, "Gi") {
+		return n << 30
+	}
+	return n << 20
 }

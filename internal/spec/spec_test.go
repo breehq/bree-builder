@@ -153,3 +153,18 @@ func TestStepCache(t *testing.T) {
 		t.Error("cache was accepted in version 0")
 	}
 }
+
+func TestStepResources(t *testing.T) {
+	base := "version: 1\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps:\n"
+	d, ps := Parse([]byte(base + "  big: {run: x, resources: {cpu: 2.5, memory: 8Gi}}\n"))
+	if len(ps) > 0 {
+		t.Fatalf("problems: %v", ps)
+	}
+	r := d.Steps["big"].Resources
+	if r.Millicores() != 2500 || r.Bytes() != 8<<30 {
+		t.Fatalf("resources %d %d", r.Millicores(), r.Bytes())
+	}
+	if _, ps := Parse([]byte(base + "  big: {run: x, resources: {memory: 8GB}}\n")); len(ps) == 0 {
+		t.Error("a bad memory size was accepted")
+	}
+}
