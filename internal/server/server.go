@@ -355,7 +355,7 @@ func (s *Server) fetchGit(w http.ResponseWriter, r *http.Request) {
 		log.Warn("git fetch failed", "error", err)
 		fail(w, 422, "fetch_failed", err.Error())
 	default:
-		digests, err := s.digests(org, res.Tree)
+		digests, contents, err := s.digests(org, res.Tree)
 		if err != nil {
 			log.Warn("digesting environments failed", "error", err)
 			fail(w, 500, "internal", err.Error())
@@ -363,7 +363,7 @@ func (s *Server) fetchGit(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Info("git fetched", "commit", res.Commit, "tree", res.Tree)
 		reply(w, 200, map[string]any{"tree": res.Tree, "commit": res.Commit, "ref": res.Ref,
-			"environments": res.Environments, "digests": digests})
+			"environments": res.Environments, "digests": digests, "contents": contents})
 	}
 }
 
@@ -378,7 +378,7 @@ func (s *Server) putArchive(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, "invalid", err.Error())
 		return
 	}
-	digests, err := s.digests(org, tree)
+	digests, contents, err := s.digests(org, tree)
 	if err != nil {
 		fail(w, 500, "internal", err.Error())
 		return
@@ -389,18 +389,27 @@ func (s *Server) putArchive(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(names)
 	slog.Info("archive stored", "org_id", org, "tree", tree)
-	reply(w, 200, map[string]any{"tree": tree, "environments": names, "digests": digests})
+	reply(w, 200, map[string]any{"tree": tree, "environments": names, "digests": digests, "contents": contents})
 }
 
-// digests names each environment a stored tree defines by what it's built from.
-func (s *Server) digests(org, tree string) (map[string]string, error) {
+// digests names each environment a stored tree defines by what it's built
+// from, and by what its warm snapshot holds.
+func (s *Server) digests(org, tree string) (digests, contents map[string]string, err error) {
 	entries, err := s.cfg.Store.Entries(org, tree)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return digest.Environments(entries, s.cfg.AgentLayer, func(hash string) ([]byte, error) {
+	envs, err := digest.Environments(entries, s.cfg.AgentLayer, func(hash string) ([]byte, error) {
 		return s.cfg.Store.ReadBlob(org, hash)
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	digests, contents = map[string]string{}, map[string]string{}
+	for name, e := range envs {
+		digests[name], contents[name] = e.Digest, e.Contents
+	}
+	return digests, contents, nil
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {

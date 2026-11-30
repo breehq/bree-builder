@@ -69,7 +69,40 @@ func TestEnvironmentsDigestsEachDefinition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got["demo"] == "" {
+	if len(got) != 1 || got["demo"].Digest == "" || got["demo"].Contents == "" {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestContentsFollowUnkeyedWarmInputs(t *testing.T) {
+	text := []byte("version: 1\nbase: debian@sha256:" + strings.Repeat("b", 64) + "\n" +
+		"steps:\n  deps:\n    run: make deps\n    inputs: [Gemfile]\n" +
+		"warm:\n  run: bin/server\n  inputs: [{path: app, key: false}, bin/server]\n")
+	at := func(files map[string]string) (string, string) {
+		t.Helper()
+		es := entries(files)
+		d, err := Of(text, es, "agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := Contents(text, es, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d, c
+	}
+	d, c := at(map[string]string{"Gemfile": "g1", "app/a.rb": "a1", "bin/server": "s1", "README": "r1"})
+
+	d2, c2 := at(map[string]string{"Gemfile": "g1", "app/a.rb": "a2", "bin/server": "s1", "README": "r1"})
+	if d2 != d || c2 == c {
+		t.Fatal("an unkeyed warm input changes the contents, not the digest")
+	}
+	d3, c3 := at(map[string]string{"Gemfile": "g1", "app/a.rb": "a1", "bin/server": "s1", "README": "r2"})
+	if d3 != d || c3 != c {
+		t.Fatal("a file outside every input changes neither")
+	}
+	d4, c4 := at(map[string]string{"Gemfile": "g1", "app/a.rb": "a1", "bin/server": "s2", "README": "r1"})
+	if d4 == d || c4 == c {
+		t.Fatal("a keyed warm input changes both")
 	}
 }
