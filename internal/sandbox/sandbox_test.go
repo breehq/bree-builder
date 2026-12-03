@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/egress"
-	"github.com/benjaminwood/bree-builder/internal/overlay"
-	"github.com/benjaminwood/bree-builder/internal/stepnet"
+	"github.com/breehq/bree-builder/internal/egress"
+	"github.com/breehq/bree-builder/internal/overlay"
+	"github.com/breehq/bree-builder/internal/stepnet"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 )

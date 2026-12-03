@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/cache"
-	"github.com/benjaminwood/bree-builder/internal/step"
+	"github.com/breehq/bree-builder/internal/cache"
+	"github.com/breehq/bree-builder/internal/step"
 )
 
 // Server is an executor's HTTP API.

@@ -1,4 +1,4 @@
-module github.com/benjaminwood/bree-builder
+module github.com/breehq/bree-builder
 
 go 1.26.8
 

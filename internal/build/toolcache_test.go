@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/results"
-	"github.com/benjaminwood/bree-builder/internal/step"
+	"github.com/breehq/bree-builder/internal/results"
+	"github.com/breehq/bree-builder/internal/step"
 )
 
 type memCaches struct {

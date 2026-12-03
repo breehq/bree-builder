@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/results"
+	"github.com/breehq/bree-builder/internal/results"
 )
 
 type fakeStore struct {

@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/cache"
-	"github.com/benjaminwood/bree-builder/internal/layer"
-	"github.com/benjaminwood/bree-builder/internal/overlay"
-	"github.com/benjaminwood/bree-builder/internal/sandbox"
-	"github.com/benjaminwood/bree-builder/internal/stepnet"
+	"github.com/breehq/bree-builder/internal/cache"
+	"github.com/breehq/bree-builder/internal/layer"
+	"github.com/breehq/bree-builder/internal/overlay"
+	"github.com/breehq/bree-builder/internal/sandbox"
+	"github.com/breehq/bree-builder/internal/stepnet"
 )
 
 func TestMain(m *testing.M) {

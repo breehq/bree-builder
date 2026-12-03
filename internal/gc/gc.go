@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/results"
+	"github.com/breehq/bree-builder/internal/results"
 )
 
 var resultTag = regexp.MustCompile(`^[a-f0-9]{64}$`)

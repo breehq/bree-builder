@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/build"
-	"github.com/benjaminwood/bree-builder/internal/kube"
+	"github.com/breehq/bree-builder/internal/build"
+	"github.com/breehq/bree-builder/internal/kube"
 )
 
 // fakeAPI is the slice of the Kubernetes API the pool uses.

@@ -7,10 +7,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/benjaminwood/bree-builder/internal/images"
-	"github.com/benjaminwood/bree-builder/internal/registryauth"
-	"github.com/benjaminwood/bree-builder/internal/results"
-	"github.com/benjaminwood/bree-builder/internal/step"
+	"github.com/breehq/bree-builder/internal/images"
+	"github.com/breehq/bree-builder/internal/registryauth"
+	"github.com/breehq/bree-builder/internal/results"
+	"github.com/breehq/bree-builder/internal/step"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )

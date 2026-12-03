@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/egress"
+	"github.com/breehq/bree-builder/internal/egress"
 )
 
 func TestSecretsAreTheStepsAloneAndNeverKept(t *testing.T) {

@@ -18,10 +18,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/build"
-	"github.com/benjaminwood/bree-builder/internal/executor"
-	"github.com/benjaminwood/bree-builder/internal/kube"
-	"github.com/benjaminwood/bree-builder/internal/step"
+	"github.com/breehq/bree-builder/internal/build"
+	"github.com/breehq/bree-builder/internal/executor"
+	"github.com/breehq/bree-builder/internal/kube"
+	"github.com/breehq/bree-builder/internal/step"
 )
 
 // Tier is how executor pods are isolated.

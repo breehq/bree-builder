@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/benjaminwood/bree-builder/internal/spec"
+	"github.com/breehq/bree-builder/internal/spec"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 )
 

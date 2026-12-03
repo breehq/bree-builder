@@ -12,8 +12,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/benjaminwood/bree-builder/internal/source"
-	"github.com/benjaminwood/bree-builder/internal/spec"
+	"github.com/breehq/bree-builder/internal/source"
+	"github.com/breehq/bree-builder/internal/spec"
 	"github.com/moby/patternmatcher"
 )
 

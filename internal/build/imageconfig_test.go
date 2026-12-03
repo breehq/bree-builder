@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/benjaminwood/bree-builder/internal/spec"
+	"github.com/breehq/bree-builder/internal/spec"
 )
 
 func TestConfigIsDeterministic(t *testing.T) {

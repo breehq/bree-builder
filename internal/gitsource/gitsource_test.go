@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benjaminwood/bree-builder/internal/source"
+	"github.com/breehq/bree-builder/internal/source"
 )
 
 const org = "01a21950-1316-725b-8c44-feca8da3d291"

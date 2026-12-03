@@ -8,7 +8,7 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"github.com/benjaminwood/bree-builder/internal/egress"
+	"github.com/breehq/bree-builder/internal/egress"
 )
 
 func TestScanFindsSecretsAcrossReads(t *testing.T) {

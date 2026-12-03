@@ -18,7 +18,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/benjaminwood/bree-builder/internal/source"
+	"github.com/breehq/bree-builder/internal/source"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"

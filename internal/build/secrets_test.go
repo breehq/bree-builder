@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benjaminwood/bree-builder/internal/egress"
-	"github.com/benjaminwood/bree-builder/internal/results"
-	"github.com/benjaminwood/bree-builder/internal/step"
+	"github.com/breehq/bree-builder/internal/egress"
+	"github.com/breehq/bree-builder/internal/results"
+	"github.com/breehq/bree-builder/internal/step"
 )
 
 const seeded = `

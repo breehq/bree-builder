@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benjaminwood/bree-builder/internal/source"
+	"github.com/breehq/bree-builder/internal/source"
 )
 
 var def = []byte("version: 1\nbase: debian@sha256:" + strings.Repeat("b", 64) + "\n" +

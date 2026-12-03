@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/kube"
+	"github.com/breehq/bree-builder/internal/kube"
 )
 
 // UnschedulableWait is how long an executor may stay unschedulable before

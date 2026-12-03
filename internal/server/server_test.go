@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benjaminwood/bree-builder/internal/source"
+	"github.com/breehq/bree-builder/internal/source"
 )
 
 type reviewer map[string]string

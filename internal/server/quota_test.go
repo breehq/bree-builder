@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benjaminwood/bree-builder/internal/gc"
-	"github.com/benjaminwood/bree-builder/internal/quota"
+	"github.com/breehq/bree-builder/internal/gc"
+	"github.com/breehq/bree-builder/internal/quota"
 )
 
 func TestRegistryQuota(t *testing.T) {

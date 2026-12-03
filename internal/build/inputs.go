@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/source"
-	"github.com/benjaminwood/bree-builder/internal/step"
+	"github.com/breehq/bree-builder/internal/source"
+	"github.com/breehq/bree-builder/internal/step"
 )
 
 // inputTime is every input file's modification time, so the same files make

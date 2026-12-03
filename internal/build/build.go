@@ -17,12 +17,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benjaminwood/bree-builder/internal/egress"
-	"github.com/benjaminwood/bree-builder/internal/registryauth"
-	"github.com/benjaminwood/bree-builder/internal/results"
-	"github.com/benjaminwood/bree-builder/internal/source"
-	"github.com/benjaminwood/bree-builder/internal/spec"
-	"github.com/benjaminwood/bree-builder/internal/step"
+	"github.com/breehq/bree-builder/internal/egress"
+	"github.com/breehq/bree-builder/internal/registryauth"
+	"github.com/breehq/bree-builder/internal/results"
+	"github.com/breehq/bree-builder/internal/source"
+	"github.com/breehq/bree-builder/internal/spec"
+	"github.com/breehq/bree-builder/internal/step"
 )
 
 // Rules changes whenever the same key would produce a different result.
