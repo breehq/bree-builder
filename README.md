@@ -234,8 +234,3 @@ with `CGO_ENABLED=0 go test -c`, copy them into one, and run them with
 Without those they skip. In the home repo, `bin/dev builder` builds and deploys
 the builder to the dev cluster. Read [AGENTS.md](AGENTS.md) before changing
 anything.
-
-## License
-
-[PolyForm Shield 1.0.0](LICENSE.md): you may use, change and run Bree for
-any purpose except providing a product that competes with it.
