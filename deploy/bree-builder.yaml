@@ -57,6 +57,8 @@ spec:
     metadata: {labels: {app: bree-builder}}
     spec:
       serviceAccountName: bree-builder
+      # Covers --drain-timeout plus the last events' delivery.
+      terminationGracePeriodSeconds: 1800
       imagePullSecrets: [{name: bree-registry}]
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532}
       containers:
@@ -70,10 +72,13 @@ spec:
         - --executor-image=${EXECUTOR_IMAGE}
         - --registry-secret=bree-registry
         - --quotas=/etc/bree-builder/quotas.yaml
+        - --drain-timeout=29m
         env: [{name: DOCKER_CONFIG, value: /etc/bree-registry}]
         ports: [{name: http, containerPort: 8080}]
         readinessProbe:
           httpGet: {path: /readyz, port: http}
+          periodSeconds: 5
+          failureThreshold: 1
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
