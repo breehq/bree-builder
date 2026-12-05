@@ -54,6 +54,7 @@ func main() {
 	stepEgress := flag.String("step-egress", "*", "comma-separated hosts steps may reach on ports 80 and 443: * for any public host")
 	stepPublicPorts := flag.String("step-public-ports", "", "comma-separated other ports steps may reach on public addresses")
 	stepAllow := flag.String("step-allow", "", "comma-separated CIDR:port exceptions to the private ranges steps can't reach")
+	drain := flag.Duration("drain-timeout", 29*time.Minute, "how long running builds may take to finish on shutdown")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("component", "bree-builder"))
@@ -140,24 +141,25 @@ func main() {
 		Assembler: &build.Assembler{Steps: steps, Push: *push, Pull: *pull, Insecure: *insecure},
 	}
 
+	api := server.New(cfg)
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           server.New(cfg).Handler(),
+		Handler:           api.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdown)
-	}()
+	served := make(chan error, 1)
+	go func() { served <- srv.ListenAndServe() }()
 	slog.Info("serving", "address", *listen)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	select {
+	case err := <-served:
 		slog.Error("serve failed", "error", err)
 		os.Exit(1)
+	case <-ctx.Done():
 	}
+	stop()
+	api.Shutdown(srv, *drain)
 }
 
 // sizeBytes reads a size such as 50Gi or 512Mi.

@@ -6,9 +6,13 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
+
+// ErrDraining refuses a new job while the builder shuts down.
+var ErrDraining = errors.New("the builder is shutting down")
 
 // Keep is how long a finished job's events stay, for callers reattaching.
 const Keep = time.Hour
@@ -79,15 +83,17 @@ func (j *Job) Follow(ctx context.Context, after int, fn func(map[string]any) err
 
 // Jobs holds the builder's jobs.
 type Jobs struct {
-	mu   sync.Mutex
-	jobs map[string]*Job
+	mu       sync.Mutex
+	jobs     map[string]*Job
+	draining bool
+	running  sync.WaitGroup
 }
 
 func key(org, id string) string { return org + "/" + id }
 
 // Start runs fn as the job org/id unless it exists, and returns the job and
-// whether this call started it.
-func (s *Jobs) Start(org, id string, fn func(ctx context.Context, j *Job)) (*Job, bool) {
+// whether this call started it. While draining, it only returns existing jobs.
+func (s *Jobs) Start(org, id string, fn func(ctx context.Context, j *Job)) (*Job, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.jobs == nil {
@@ -95,17 +101,53 @@ func (s *Jobs) Start(org, id string, fn func(ctx context.Context, j *Job)) (*Job
 	}
 	s.collect()
 	if j, ok := s.jobs[key(org, id)]; ok {
-		return j, false
+		return j, false, nil
+	}
+	if s.draining {
+		return nil, false, ErrDraining
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &Job{ID: id, Org: org, wake: make(chan struct{}), cancel: cancel}
 	s.jobs[key(org, id)] = j
+	s.running.Add(1)
 	go func() {
+		defer s.running.Done()
 		defer cancel()
 		defer j.finish()
 		fn(ctx, j)
 	}()
-	return j, true
+	return j, true, nil
+}
+
+// Drain refuses new jobs from now on, and returns how many are running.
+func (s *Jobs) Drain() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.draining = true
+	n := 0
+	for _, j := range s.jobs {
+		j.mu.Lock()
+		if !j.done {
+			n++
+		}
+		j.mu.Unlock()
+	}
+	return n
+}
+
+// Wait returns once every running job has finished, or ctx ends. Call it after Drain.
+func (s *Jobs) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Get returns a job, if the builder has it.

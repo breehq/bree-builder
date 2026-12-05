@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/breehq/bree-builder/internal/build"
@@ -73,9 +74,10 @@ type Engine struct {
 }
 
 type Server struct {
-	cfg     Config
-	jobs    jobs.Jobs
-	flights build.Flights
+	cfg      Config
+	jobs     jobs.Jobs
+	flights  build.Flights
+	draining atomic.Bool
 }
 
 func New(cfg Config) *Server { return &Server{cfg: cfg} }
@@ -87,7 +89,13 @@ var (
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if s.draining.Load() {
+			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("ok\n"))
+	})
 	mux.Handle("POST /v0/validate", s.auth(s.validate))
 	mux.Handle("POST /v0/orgs/{org}/sources/git", s.auth(s.fetchGit))
 	mux.Handle("POST /v0/orgs/{org}/sources/archive", s.auth(s.putArchive))
@@ -202,9 +210,15 @@ func (s *Server) build(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = randomID()
 	}
-	job, _ := s.jobs.Start(org, id, func(ctx context.Context, j *jobs.Job) {
+	job, _, err := s.jobs.Start(org, id, func(ctx context.Context, j *jobs.Job) {
 		s.runBuild(ctx, org, req, def, jobSink{j})
 	})
+	if errors.Is(err, jobs.ErrDraining) {
+		slog.Info("build refused: shutting down", "org_id", org, "environment", req.Environment, "build_id", id)
+		w.Header().Set("Retry-After", "5")
+		fail(w, http.StatusServiceUnavailable, "unavailable", "the builder is restarting; retry the build")
+		return
+	}
 	after, _ := strconv.Atoi(r.URL.Query().Get("after"))
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
