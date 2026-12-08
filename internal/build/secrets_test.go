@@ -78,7 +78,7 @@ func TestSecretsAreMountedOnlyWhereDeclaredAndKeyedByVersion(t *testing.T) {
 	exec.reset()
 	_, err = build(2, nil)
 	var refused *SecretRefused
-	if !errors.As(err, &refused) || refused.Unknown || !strings.Contains(err.Error(), "bree builds approve b1 --secret seed-key") {
+	if !errors.As(err, &refused) || refused.Unknown || !strings.Contains(err.Error(), "needs secret seed-key") {
 		t.Fatalf("an untrusted build with a new version: %v", err)
 	}
 	if len(exec.ran) != 0 {

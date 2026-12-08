@@ -97,7 +97,7 @@ func (e *SecretRefused) Error() string {
 	if e.Unknown {
 		return fmt.Sprintf("step %s needs secret %s, which the organization doesn't have, or hasn't granted for steps to mount in this repository's builds", e.Step, e.Secret)
 	}
-	return fmt.Sprintf("step %s needs secret %s, which only builds of the default branch receive; an owner can approve it for this build with: bree builds approve %s --secret %s", e.Step, e.Secret, e.Build, e.Secret)
+	return fmt.Sprintf("step %s needs secret %s, which only builds of the default branch receive, unless an owner approves it for the environment", e.Step, e.Secret)
 }
 
 // Executor runs a step.
