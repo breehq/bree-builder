@@ -156,3 +156,26 @@ func TestCredentialsAreRenewedBeforeTheyExpire(t *testing.T) {
 		}
 	}
 }
+
+func TestExecutorsRunWherePlaced(t *testing.T) {
+	f := newFakeAPI()
+	p := testPool(t, f, 1)
+	p.Cfg.Placement = Placement{
+		NodeSelector: map[string]string{"bree.dev/pool": "sandbox"},
+		Tolerations:  []map[string]any{{"key": "ate.dev/sandboxClass", "operator": "Exists", "effect": "NoSchedule"}},
+	}
+	_, rel, err := p.Acquire(context.Background(), org, build.Size{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel(nil)
+	for k, o := range f.objects {
+		if !strings.HasPrefix(k, "pods/") {
+			continue
+		}
+		spec := o["spec"].(map[string]any)
+		if spec["nodeSelector"].(map[string]any)["bree.dev/pool"] != "sandbox" || len(spec["tolerations"].([]any)) != 1 {
+			t.Fatalf("placement: %v %v", spec["nodeSelector"], spec["tolerations"])
+		}
+	}
+}
