@@ -57,7 +57,11 @@ func (p *Pool) deliver(ctx context.Context, e *pod) error {
 	p.mu.Lock()
 	e.credExpires = c.Expires
 	p.mu.Unlock()
-	p.Log.Info("executor registry credential delivered", "org_id", e.org, "pod", e.name, "expires", c.Expires)
+	log := p.Log.With("org_id", e.org, "pod", e.name)
+	if !c.Expires.IsZero() {
+		log = log.With("expires", c.Expires)
+	}
+	log.Info("executor registry credential delivered")
 	return nil
 }
 
