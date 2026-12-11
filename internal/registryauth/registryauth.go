@@ -1,7 +1,9 @@
-// Package registryauth authenticates the builder's and executors' registry
-// calls with the Docker config the pod mounts (DOCKER_CONFIG), anonymously
-// when there's none. A build's own registry credentials (ADR 0025) ride in
-// its context and are used only to pull from their registries.
+// Package registryauth authenticates registry calls. The builder's own use
+// the Docker config its pod mounts (DOCKER_CONFIG), or the cloud identity a
+// keychain adds. Executors hold no registry identity: the builder issues each
+// one a credential for its organization alone and refreshes it. A build's own
+// registry credentials (ADR 0025) ride in its context and are used only to
+// pull from their registries.
 package registryauth
 
 import (
@@ -14,7 +16,7 @@ import (
 
 // Options are a registry call's context and credentials.
 func Options(ctx context.Context) []remote.Option {
-	return []remote.Option{remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain)}
+	return []remote.Option{remote.WithContext(ctx), remote.WithAuthFromKeychain(keychain())}
 }
 
 // Source is a credential for pulling from a registry.

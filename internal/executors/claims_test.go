@@ -15,6 +15,7 @@ import (
 
 	"github.com/breehq/bree-builder/internal/build"
 	"github.com/breehq/bree-builder/internal/kube"
+	"github.com/breehq/bree-builder/internal/registryauth"
 )
 
 // fakeAPI is the slice of the Kubernetes API the pool uses.
@@ -140,7 +141,8 @@ func testPool(t *testing.T, f *fakeAPI, maxPerOrg int) *Pool {
 		Kube: kube.NewClientAt(srv.URL, "t", srv.Client()),
 		Log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Cfg: Config{Namespace: "ns", Image: "exec", Tier: Privileged, MaxPerOrg: maxPerOrg, IdleTTL: time.Hour,
-			StorageClass: "local", CacheSize: "10Gi"},
+			StorageClass: "local", CacheSize: "10Gi", Registry: &fakeIssuer{}},
+		send: func(context.Context, *pod, registryauth.Credential) error { return nil },
 	}
 }
 

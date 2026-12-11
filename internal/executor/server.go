@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/breehq/bree-builder/internal/cache"
+	"github.com/breehq/bree-builder/internal/registryauth"
 	"github.com/breehq/bree-builder/internal/step"
 )
 
@@ -26,6 +27,10 @@ type Server struct {
 	// Slots is how many steps run at once.
 	Slots int
 	Log   *slog.Logger
+	// Registry holds the credential the builder issues for Bree's registry,
+	// RegistryHost; the executor has no other.
+	Registry     *registryauth.Holder
+	RegistryHost string
 
 	once sync.Once
 	sem  chan struct{}
@@ -67,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/status", s.auth(s.status))
 	mux.HandleFunc("GET /v1/layers/{diff}", s.auth(s.hasLayer))
 	mux.HandleFunc("POST /v1/steps", s.auth(s.runStep))
+	mux.HandleFunc("PUT /v1/registry-credential", s.auth(s.setCredential))
 	return mux
 }
 
@@ -94,6 +100,21 @@ func (s *Server) hasLayer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNotFound)
+}
+
+func (s *Server) setCredential(w http.ResponseWriter, r *http.Request) {
+	var c registryauth.Credential
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&c); err != nil {
+		http.Error(w, "bad credential: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if s.Registry == nil || c.Registry != s.RegistryHost {
+		http.Error(w, "this executor reaches only "+s.RegistryHost, http.StatusBadRequest)
+		return
+	}
+	s.Registry.Set(c)
+	s.Log.Info("registry credential received", "expires", c.Expires)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) runStep(w http.ResponseWriter, r *http.Request) {
