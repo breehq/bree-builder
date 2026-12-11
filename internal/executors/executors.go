@@ -62,6 +62,15 @@ type Config struct {
 	RegistrySecret string
 	// Registry issues each executor its organization's registry credential.
 	Registry registryauth.Issuer
+	// Placement is where executor pods run: privileged, they belong on the
+	// nodes kept for sandboxes in a cluster shared with other workloads.
+	Placement Placement
+}
+
+// Placement is a pod's node selector and tolerations.
+type Placement struct {
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+	Tolerations  []map[string]any  `json:"tolerations,omitempty"`
 }
 
 // renewBefore is how long before a credential expires the pool replaces it.
@@ -321,6 +330,12 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 			}},
 			"volumes": volumes,
 		},
+	}
+	if len(p.Cfg.Placement.NodeSelector) > 0 {
+		spec["spec"].(map[string]any)["nodeSelector"] = p.Cfg.Placement.NodeSelector
+	}
+	if len(p.Cfg.Placement.Tolerations) > 0 {
+		spec["spec"].(map[string]any)["tolerations"] = p.Cfg.Placement.Tolerations
 	}
 	created := time.Now()
 	if err := p.Kube.Do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", spec, nil); err != nil {

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -48,6 +49,7 @@ func main() {
 	execCPU := flag.String("executor-cpu", "", "CPU an executor pod requests")
 	execMem := flag.String("executor-memory", "", "memory an executor pod requests")
 	execTier := flag.String("executor-tier", "privileged", "how executor pods are isolated")
+	execPlacement := flag.String("executor-placement", "", `JSON {"nodeSelector": {...}, "tolerations": [...]} for executor pods`)
 	quotasPath := flag.String("quotas", "", "YAML file of per-organization quotas (executors, registry); none means no limits")
 	retention := flag.Duration("result-retention", 30*24*time.Hour, "how long a step result nothing uses is kept")
 	gcEvery := flag.Duration("gc-interval", 6*time.Hour, "how often the registry is collected")
@@ -137,6 +139,15 @@ func main() {
 			}
 		}
 	}()
+	var placement executors.Placement
+	if *execPlacement != "" {
+		dec := json.NewDecoder(strings.NewReader(*execPlacement))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&placement); err != nil {
+			slog.Error("bad flag", "flag", "executor-placement", "error", err)
+			os.Exit(2)
+		}
+	}
 	pool := &executors.Pool{Kube: kc, Log: slog.Default(), Cfg: executors.Config{
 		Namespace: *execNS, Image: *execImage, Tier: executors.Tier(*execTier), Args: execArgs,
 		Limit: func(org string) (int, error) {
@@ -144,7 +155,7 @@ func main() {
 			return l.Executors, err
 		},
 		StorageClass: *execClass, CacheSize: *execCacheSize, CacheMaxAge: *execCacheAge, MaxPerOrg: *execMax, IdleTTL: *execIdle, CPU: *execCPU, Memory: *execMem,
-		RegistrySecret: *registrySecret, Registry: issuer,
+		RegistrySecret: *registrySecret, Registry: issuer, Placement: placement,
 	}}
 	go pool.Start(context.Background())
 	cfg.Engine = &server.Engine{
