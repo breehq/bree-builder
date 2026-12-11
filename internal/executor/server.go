@@ -113,7 +113,11 @@ func (s *Server) setCredential(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Registry.Set(c)
-	s.Log.Info("registry credential received", "expires", c.Expires)
+	log := s.Log
+	if !c.Expires.IsZero() {
+		log = log.With("expires", c.Expires)
+	}
+	log.Info("registry credential received")
 	w.WriteHeader(http.StatusNoContent)
 }
 
