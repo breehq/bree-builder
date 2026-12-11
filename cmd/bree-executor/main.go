@@ -24,10 +24,12 @@ import (
 	"github.com/breehq/bree-builder/internal/executor"
 	"github.com/breehq/bree-builder/internal/layer"
 	"github.com/breehq/bree-builder/internal/overlay"
+	"github.com/breehq/bree-builder/internal/registryauth"
 	"github.com/breehq/bree-builder/internal/results"
 	"github.com/breehq/bree-builder/internal/sandbox"
 	"github.com/breehq/bree-builder/internal/step"
 	"github.com/breehq/bree-builder/internal/stepnet"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
 func main() {
@@ -158,13 +160,15 @@ func run(log *slog.Logger, listen, root, org, tokenFile, registry string, insecu
 			log.Error("egress proxy stopped", "error", err)
 		}
 	}()
-	store := &results.Store{Prefix: registry, Insecure: insecure}
+	holder := &registryauth.Holder{}
+	store := &results.Store{Prefix: registry, Insecure: insecure, Options: []remote.Option{remote.WithAuthFromKeychain(holder)}}
 	runner := &step.Runner{
 		Cache: c, Net: pool, Blobs: store, Work: filepath.Join(root, "work"), Init: self,
 		Runtime:   &sandbox.Runtime{Binary: runc, State: filepath.Join(root, "runc"), Bundles: filepath.Join(root, "bundles")},
 		UserXattr: userxattr, Whiteouts: whiteouts, Resolv: "/etc/resolv.conf", Proxy: proxy,
 	}
-	srv := &executor.Server{Org: org, Token: strings.TrimSpace(string(token)), Runner: runner, Cache: c, Slots: slots, Log: log}
+	srv := &executor.Server{Org: org, Token: strings.TrimSpace(string(token)), Runner: runner, Cache: c, Slots: slots, Log: log,
+		Registry: holder, RegistryHost: registryauth.Host(registry)}
 	log.Info("executor ready", "listen", listen, "whiteouts", whiteouts.String(), "userxattr", userxattr)
 
 	hs := &http.Server{Addr: listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}

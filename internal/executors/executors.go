@@ -21,6 +21,7 @@ import (
 	"github.com/breehq/bree-builder/internal/build"
 	"github.com/breehq/bree-builder/internal/executor"
 	"github.com/breehq/bree-builder/internal/kube"
+	"github.com/breehq/bree-builder/internal/registryauth"
 	"github.com/breehq/bree-builder/internal/step"
 )
 
@@ -56,10 +57,15 @@ type Config struct {
 	IdleTTL time.Duration
 	CPU     string
 	Memory  string
-	// RegistrySecret is a Docker config Secret executors pull their image
-	// and reach the registry with.
+	// RegistrySecret is a Docker config Secret the kubelet pulls the
+	// executor's image with; executors never see it.
 	RegistrySecret string
+	// Registry issues each executor its organization's registry credential.
+	Registry registryauth.Issuer
 }
+
+// renewBefore is how long before a credential expires the pool replaces it.
+const renewBefore = 20 * time.Minute
 
 // Pool creates and reuses executor pods.
 type Pool struct {
@@ -72,6 +78,10 @@ type Pool struct {
 	start sync.Once
 	// idle overrides IdleTTL per organization.
 	idle map[string]time.Duration
+	// creds are organizations' issued registry credentials.
+	creds map[string]registryauth.Credential
+	// send delivers a credential; nil is the executor's API.
+	send func(ctx context.Context, e *pod, c registryauth.Credential) error
 }
 
 // SetIdle keeps an organization's executors d after their last step, or
@@ -113,6 +123,8 @@ type pod struct {
 	inUse    int
 	ready    bool
 	lastUsed time.Time
+	// credExpires is when the executor's registry credential expires.
+	credExpires time.Time
 }
 
 // Acquire returns an executor of org with a free slot, creating one if none
@@ -167,6 +179,10 @@ func (p *Pool) Acquire(ctx context.Context, org string, size build.Size) (build.
 				e.inUse++
 				e.lastUsed = time.Now()
 				p.mu.Unlock()
+				if err := p.renew(ctx, e); err != nil {
+					p.releaser(e)(nil)
+					return nil, nil, err
+				}
 				return p.client(e), p.releaser(e), nil
 			}
 			if !e.ready {
@@ -282,13 +298,8 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 		map[string]any{"name": "token", "mountPath": "/etc/bree-executor", "readOnly": true},
 		map[string]any{"name": "state", "mountPath": "/var/lib/bree-executor"},
 	}
-	var env, pullSecrets []any
+	var pullSecrets []any
 	if p.Cfg.RegistrySecret != "" {
-		volumes = append(volumes, map[string]any{"name": "registry", "secret": map[string]any{
-			"secretName": p.Cfg.RegistrySecret, "items": []any{map[string]any{"key": ".dockerconfigjson", "path": "config.json"}},
-		}})
-		mounts = append(mounts, map[string]any{"name": "registry", "mountPath": "/etc/bree-registry", "readOnly": true})
-		env = append(env, map[string]any{"name": "DOCKER_CONFIG", "value": "/etc/bree-registry"})
 		pullSecrets = append(pullSecrets, map[string]any{"name": p.Cfg.RegistrySecret})
 	}
 	spec := map[string]any{
@@ -306,7 +317,6 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 				"securityContext": map[string]any{"privileged": true},
 				"readinessProbe":  map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": 8080}, "periodSeconds": 1},
 				"resources":       resources,
-				"env":             env,
 				"volumeMounts":    mounts,
 			}},
 			"volumes": volumes,
@@ -339,6 +349,11 @@ func (p *Pool) create(ctx context.Context, e *pod, size build.Size) error {
 			if c.Type == "Ready" && c.Status == "True" && got.Status.PodIP != "" {
 				p.mu.Lock()
 				e.addr = "http://" + got.Status.PodIP + ":8080"
+				p.mu.Unlock()
+				if err := p.deliver(ctx, e); err != nil {
+					return err
+				}
+				p.mu.Lock()
 				e.ready = true
 				p.mu.Unlock()
 				p.Log.Info("executor ready", "org_id", e.org, "pod", e.name, "node", got.Spec.NodeName, "seconds", time.Since(created).Seconds())
@@ -393,6 +408,7 @@ func (p *Pool) Start(ctx context.Context) {
 			p.Log.Info("adopted executors", "count", n)
 		}
 		go p.reap()
+		go p.renewAll()
 	})
 }
 
@@ -443,8 +459,19 @@ func (p *Pool) adopt(ctx context.Context) (int, error) {
 			p.pods = map[string]*pod{}
 		}
 		class := item.Metadata.Labels["bree.dev/size"]
-		p.pods[item.Metadata.Name] = &pod{name: item.Metadata.Name, org: org, token: token, class: class,
-			claim: item.Metadata.Labels["bree.dev/cache"], addr: "http://" + item.Status.PodIP + ":8080", ready: true, lastUsed: time.Now()}
+		e := &pod{name: item.Metadata.Name, org: org, token: token, class: class,
+			claim: item.Metadata.Labels["bree.dev/cache"], addr: "http://" + item.Status.PodIP + ":8080", lastUsed: time.Now()}
+		p.pods[e.name] = e
+		p.mu.Unlock()
+		if err := p.deliver(ctx, e); err != nil {
+			p.Log.Warn("executor not adopted: its registry credential wasn't delivered; leaving it to the reaper", "pod", e.name, "error", err)
+			p.mu.Lock()
+			delete(p.pods, e.name)
+			p.mu.Unlock()
+			continue
+		}
+		p.mu.Lock()
+		e.ready = true
 		p.mu.Unlock()
 		n++
 	}
