@@ -48,7 +48,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=LicenseRef-PolyForm-Shield-1.0.0
+            org.opencontainers.image.licenses=Apache-2.0
           outputs: type=image,name=ghcr.io/breehq/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
       - name: Record the digest
