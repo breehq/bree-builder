@@ -54,8 +54,8 @@ func main() {
 	retention := flag.Duration("result-retention", 30*24*time.Hour, "how long a step result nothing uses is kept")
 	gcEvery := flag.Duration("gc-interval", 6*time.Hour, "how often the registry is collected")
 	registrySecret := flag.String("registry-secret", "", "Docker config Secret the kubelet pulls the executor image with")
-	registryAuth := flag.String("registry-auth", "docker-config", "how the registry is reached: docker-config (the pod's DOCKER_CONFIG) or ecr (the pod's AWS identity)")
-	scopedRole := flag.String("registry-scoped-role", "", "with ecr: the IAM role each organization's executor credentials are scoped from")
+	registryAuth := flag.String("registry-auth", "docker-config", "how the registry is reached: docker-config (the pod's DOCKER_CONFIG), ecr (the pod's AWS identity) or gar (the pod's Google identity)")
+	scopedRole := flag.String("registry-scoped-role", "", "with ecr: the IAM role each organization's executor credentials are scoped from; with gar: the service account they're issued for")
 	stepEgress := flag.String("step-egress", "*", "comma-separated hosts steps may reach on ports 80 and 443: * for any public host")
 	stepPublicPorts := flag.String("step-public-ports", "", "comma-separated other ports steps may reach on public addresses")
 	stepAllow := flag.String("step-allow", "", "comma-separated CIDR:port exceptions to the private ranges steps can't reach")
@@ -101,6 +101,14 @@ func main() {
 		}
 		registryauth.UseKeychain(e)
 		issuer = e
+	case "gar":
+		g, err := registryauth.NewGAR(*push+"/orgs", *scopedRole)
+		if err != nil {
+			slog.Error("Artifact Registry", "error", err)
+			os.Exit(2)
+		}
+		registryauth.UseKeychain(g)
+		issuer = g
 	default:
 		slog.Error("bad flag", "flag", "registry-auth", "value", *registryAuth)
 		os.Exit(2)
