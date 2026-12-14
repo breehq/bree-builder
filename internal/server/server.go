@@ -99,6 +99,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /v0/validate", s.auth(s.validate))
 	mux.Handle("POST /v0/orgs/{org}/sources/git", s.auth(s.fetchGit))
 	mux.Handle("POST /v0/orgs/{org}/sources/archive", s.auth(s.putArchive))
+	mux.Handle("GET /v0/orgs/{org}/sources/{tree}", s.auth(s.sourceEntries))
 	mux.Handle("POST /v0/orgs/{org}/builds", s.auth(s.build))
 	mux.Handle("DELETE /v0/orgs/{org}/builds/{id}", s.auth(s.cancelBuild))
 	mux.Handle("GET /v0/orgs/{org}/tool-caches", s.auth(s.toolCaches))
@@ -411,6 +412,21 @@ func (s *Server) putArchive(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(names)
 	slog.Info("archive stored", "org_id", org, "tree", tree)
 	reply(w, 200, map[string]any{"tree": tree, "environments": names, "digests": digests, "contents": contents})
+}
+
+// sourceEntries lists a stored tree's files: path, mode, content hash and
+// size, so the core can name parts of a source by content.
+func (s *Server) sourceEntries(w http.ResponseWriter, r *http.Request) {
+	tree := r.PathValue("tree")
+	entries, err := s.cfg.Store.Entries(r.PathValue("org"), tree)
+	switch {
+	case errors.Is(err, source.ErrUnknown):
+		fail(w, 404, "not_found", err.Error())
+	case err != nil:
+		fail(w, 400, "invalid", err.Error())
+	default:
+		reply(w, 200, map[string]any{"tree": tree, "entries": entries})
+	}
 }
 
 // digests names each environment a stored tree defines by what it's built

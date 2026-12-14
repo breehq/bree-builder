@@ -120,6 +120,36 @@ func archive(t *testing.T, files map[string]string) string {
 	return buf.String()
 }
 
+func TestAStoredTreeListsItsEntries(t *testing.T) {
+	srv := setup(t)
+	files := map[string]string{"extensions/a/index.ts": "a", "package.json": "{}"}
+	_, stored := call(t, srv, "core-token", "POST", "/v0/orgs/"+org+"/sources/archive", archive(t, files))
+	tree := stored["tree"].(string)
+
+	code, out := call(t, srv, "core-token", "GET", "/v0/orgs/"+org+"/sources/"+tree, "")
+	if code != 200 || out["tree"] != tree {
+		t.Fatalf("%d %v", code, out)
+	}
+	paths := map[string]string{}
+	for _, e := range out["entries"].([]any) {
+		e := e.(map[string]any)
+		paths[e["path"].(string)] = e["hash"].(string)
+	}
+	if len(paths) != 2 || len(paths["extensions/a/index.ts"]) != 64 || paths["package.json"] == paths["extensions/a/index.ts"] {
+		t.Fatalf("entries: %v", paths)
+	}
+
+	if code, _ := call(t, srv, "core-token", "GET", "/v0/orgs/"+org+"/sources/"+strings.Repeat("f", 64), ""); code != 404 {
+		t.Errorf("an unknown tree: %d", code)
+	}
+	if code, _ := call(t, srv, "core-token", "GET", "/v0/orgs/"+org+"/sources/nope", ""); code != 400 {
+		t.Errorf("an invalid tree: %d", code)
+	}
+	if code, _ := call(t, srv, "other-token", "GET", "/v0/orgs/"+org+"/sources/"+tree, ""); code != 401 {
+		t.Errorf("another caller: %d", code)
+	}
+}
+
 func TestAnArchiveIsStoredWithItsEnvironmentsDigests(t *testing.T) {
 	srv := setup(t)
 	def := "version: 1\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x, inputs: [deps]}}\n"
