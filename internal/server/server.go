@@ -130,6 +130,9 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 type validation struct {
 	Name     string         `json:"name"`
 	Problems []spec.Problem `json:"problems"`
+	// Network is what the environment requests, for the core to check against
+	// the organization's ceiling (ADR 0033).
+	Network *spec.Network `json:"network,omitempty"`
 }
 
 func (s *Server) validate(w http.ResponseWriter, r *http.Request) {
@@ -150,8 +153,12 @@ func (s *Server) validate(w http.ResponseWriter, r *http.Request) {
 		if !spec.ValidName(n) {
 			v.Problems = append(v.Problems, spec.Problem{Message: "environment names use lowercase letters, digits and dashes (up to 40)"})
 		}
-		if _, ps := spec.Parse([]byte(req.Environments[n])); ps != nil {
+		d, ps := spec.Parse([]byte(req.Environments[n]))
+		if ps != nil {
 			v.Problems = append(v.Problems, ps...)
+		}
+		if d != nil {
+			v.Network = d.NetworkRequest()
 		}
 		out = append(out, v)
 	}
@@ -547,7 +554,7 @@ func (s *Server) runEngine(ctx context.Context, org string, req buildRequest, de
 	if err != nil {
 		return err
 	}
-	ev.emit(map[string]any{"event": "built", "image": a.Image, "digest": a.Digest, "runtime": def.Runtime(a.Services)})
+	ev.emit(map[string]any{"event": "built", "image": a.Image, "digest": a.Digest, "runtime": def.Runtime(a.Services), "network": def.NetworkRequest()})
 	return nil
 }
 

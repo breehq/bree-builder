@@ -27,6 +27,7 @@ type Definition struct {
 	Services  map[string]Service `yaml:"services"`
 	Warm      *Warm              `yaml:"warm"`
 	Workspace Workspace          `yaml:"workspace"`
+	Network   *Network           `yaml:"network"`
 }
 
 // secretName is how the core names an organization's secrets.
@@ -392,6 +393,7 @@ func (d *Definition) Validate() []Problem {
 			add("workspace.capabilities", "%q isn't a capability a workspace can add", c)
 		}
 	}
+	d.Network.validate(add)
 	return ps
 }
 

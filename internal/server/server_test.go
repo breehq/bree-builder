@@ -88,6 +88,22 @@ func TestValidateReportsProblemsPerEnvironment(t *testing.T) {
 	if len(envs[1].(map[string]any)["problems"].([]any)) != 0 {
 		t.Fatalf("web: %v", envs[1])
 	}
+	if _, ok := envs[1].(map[string]any)["network"]; ok {
+		t.Fatalf("web requests no network: %v", envs[1])
+	}
+}
+
+func TestValidateReportsWhatAnEnvironmentRequests(t *testing.T) {
+	srv := setup(t)
+	body, _ := json.Marshal(map[string]any{"environments": map[string]string{
+		"web": "version: 1\nbase: debian@sha256:" + strings.Repeat("0", 64) + "\nsteps: {a: {run: x}}\nnetwork: {allow: [{hosts: [api.stripe.com]}]}\n",
+	}})
+	code, out := call(t, srv, "core-token", "POST", "/v0/validate", string(body))
+	env := out["environments"].([]any)[0].(map[string]any)
+	got, _ := json.Marshal(env["network"])
+	if code != 200 || string(got) != `{"allow":[{"hosts":["api.stripe.com"],"mode":"inspect","ports":[443]}]}` {
+		t.Fatalf("%d %s", code, got)
+	}
 }
 
 func archive(t *testing.T, files map[string]string) string {
