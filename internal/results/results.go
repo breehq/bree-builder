@@ -459,6 +459,8 @@ func (s *Store) Tags(ctx context.Context, org string) ([]string, error) {
 
 // Delete removes the manifest a tag names, and every tag naming it. The
 // registry reclaims blobs no manifest references by its own collection.
+// Artifact Registry refuses to delete a manifest that still has a tag, so
+// there Delete removes this tag, and the manifest once no other tag names it.
 func (s *Store) Delete(ctx context.Context, org, tag string) error {
 	repo, err := s.repo(org)
 	if err != nil {
@@ -472,5 +474,20 @@ func (s *Store) Delete(ctx context.Context, org, tag string) error {
 		}
 		return err
 	}
-	return remote.Delete(repo.Digest(desc.Digest.String()), s.opts(ctx)...)
+	manifest := repo.Digest(desc.Digest.String())
+	if err := remote.Delete(manifest, s.opts(ctx)...); !stillTagged(err) {
+		return err
+	}
+	if err := remote.Delete(repo.Tag(tag), s.opts(ctx)...); err != nil {
+		return err
+	}
+	if err := remote.Delete(manifest, s.opts(ctx)...); !stillTagged(err) {
+		return err
+	}
+	return nil
+}
+
+func stillTagged(err error) bool {
+	var te *transport.Error
+	return errors.As(err, &te) && hasCode(te, "GOOGLE_MANIFEST_DANGLING_TAG")
 }
